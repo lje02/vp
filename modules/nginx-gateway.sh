@@ -1142,7 +1142,12 @@ server {
     listen 80;
     listen [::]:80;
     server_name $domain;
-    return 301 ${target_url};
+
+$(acme_challenge_location_lines)
+
+    location / {
+        return 301 ${target_url};
+    }
 }
 
 EOF
@@ -1177,6 +1182,41 @@ ensure_certbot() {
 
 ensure_openssl() { command -v openssl &>/dev/null || install_pkg openssl; }
 
+
+# 申请前自检：本机 nginx 能否在 80 端口对该域名返回 ACME 验证文件。
+# 失败时不要去打 Let's Encrypt —— 每次失败验证都会计入「每域名每小时 5 次」的限额。
+_acme_preflight() {
+    local domain="$1" token f code
+    command -v curl &>/dev/null || return 0
+    systemctl is-active --quiet nginx || return 0
+    token="preflight-$$-${RANDOM}"
+    mkdir -p "${ACME_WEBROOT}/.well-known/acme-challenge"
+    f="${ACME_WEBROOT}/.well-known/acme-challenge/${token}"
+    echo ok > "$f"; chmod 644 "$f"
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Host: ${domain}" \
+        "http://127.0.0.1/.well-known/acme-challenge/${token}" 2>/dev/null)
+    rm -f "$f"
+    [[ "$code" == "200" ]]
+}
+
+# 运行 certbot 并识别 Let's Encrypt 限流；限流时设置 _CB_RATELIMIT=1
+_CB_RATELIMIT=0
+_certbot_run() {
+    local out rc
+    out=$(mktemp)
+    certbot "$@" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
+    if grep -qiE "too many failed (authorizations|validations)|rateLimited|rate limit" "$out"; then
+        _CB_RATELIMIT=1
+    fi
+    rm -f "$out"
+    return "$rc"
+}
+
+_cert_ratelimit_die() {
+    die "Let's Encrypt 已限流（同一域名每小时最多 5 次失败验证）。之前 80 端口未开放时的失败尝试已用掉额度，请等待约 1 小时后再申请；期间不要反复重试，否则窗口会一直顺延。"
+}
+
 cert_issue_auto() {
     local domain="$1"
     [[ -z "$domain" ]] && die "错误: 未提供域名参数"
@@ -1189,26 +1229,26 @@ cert_issue_auto() {
 
     info "申请 Let's Encrypt 证书: ${domain}..."
 
-    # FIX: 优先用共享 webroot 方式（00-block-ip.conf 已放行该目录），
-    # 不需要停止/依赖 nginx 已有站点配置，新域名建站前也能直接申请成功，
-    # 且不会像 standalone 那样导致本机其它站点短暂中断
+    local nginx_ok=false
     if systemctl is-active --quiet nginx && nginx -t &>/dev/null; then
-        mkdir -p "${ACME_WEBROOT}/.well-known/acme-challenge"
-        if certbot certonly --webroot -w "$ACME_WEBROOT" -d "$domain" \
-            --agree-tos --email "$email" --no-eff-email --non-interactive; then
-            success "证书申请成功: ${LE_CERT_BASE}/${domain}/"
-            return 0
+        nginx_ok=true
+    fi
+
+    # 1) nginx 在线：先本机自检，再用共享 webroot 申请（不停服）
+    if $nginx_ok; then
+        if _acme_preflight "$domain"; then
+            if _certbot_run certonly --webroot -w "$ACME_WEBROOT" -d "$domain" \
+                --agree-tos --email "$email" --no-eff-email --non-interactive; then
+                success "证书申请成功: ${LE_CERT_BASE}/${domain}/"
+                return 0
+            fi
+            [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
+            die "证书申请失败：本机验证通过但 Let's Encrypt 访问不到，请检查域名解析（A/AAAA）、云防火墙/安全组与本机防火墙是否放行 80/tcp，并查看上方 Certbot 日志。"
         fi
-        warn "Webroot 方式申请失败，尝试 Nginx 插件方式..."
+        warn "本机自检失败：nginx 没有在 80 端口返回验证文件（未向 Let's Encrypt 发起请求，不消耗限额），改用 Standalone 模式..."
     fi
 
-    if certbot certonly --nginx -d "$domain" \
-        --agree-tos --email "$email" --no-eff-email --non-interactive; then
-        success "证书申请成功: ${LE_CERT_BASE}/${domain}/"
-        return 0
-    fi
-
-    warn "Nginx 插件申请失败，尝试回退到 Standalone 模式..."
+    # 2) Standalone：暂停 nginx 释放 80 端口
     local nginx_was_active=false
     if systemctl is-active --quiet nginx; then
         nginx_was_active=true
@@ -1216,27 +1256,25 @@ cert_issue_auto() {
         systemctl stop nginx 2>/dev/null || true
     fi
 
-    if certbot certonly --standalone -d "$domain" \
-        --agree-tos --email "$email" --no-eff-email --non-interactive; then
-        if $nginx_was_active; then
-            info "正在恢复 Nginx 服务..."
-            # FIX: 之前用 "|| true" 静默吞掉启动失败，导致证书申请成功后
-            # nginx 实际处于停止状态而脚本毫无察觉，直到后面 reload 时才报错。
-            if systemctl start nginx 2>&1; then
-                success "Nginx 已恢复运行"
-            else
-                warn "Nginx 恢复启动失败！请立即执行 'nginx -t' 和 'journalctl -xeu nginx' 排查，当前站点可能不可访问"
-            fi
+    local rc=1
+    _certbot_run certonly --standalone -d "$domain" \
+        --agree-tos --email "$email" --no-eff-email --non-interactive && rc=0
+
+    if $nginx_was_active; then
+        info "正在恢复 Nginx 服务..."
+        if systemctl start nginx 2>&1; then
+            success "Nginx 已恢复运行"
+        else
+            warn "Nginx 恢复启动失败！请立即执行 'nginx -t' 和 'journalctl -xeu nginx' 排查"
         fi
+    fi
+
+    if [[ $rc -eq 0 ]]; then
         success "证书申请成功: ${LE_CERT_BASE}/${domain}/"
         return 0
-    else
-        if $nginx_was_active; then
-            info "申请失败，正在尝试恢复 Nginx 服务..."
-            systemctl start nginx 2>&1 || warn "Nginx 恢复启动也失败了，请手动检查"
-        fi
-        die "证书申请彻底失败！请检查域名解析、防火墙 80 端口是否开放，或查看上方 Certbot 日志。"
     fi
+    [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
+    die "证书申请失败！请检查域名解析、云防火墙/本机防火墙 80/tcp 是否开放，或查看上方 Certbot 日志。"
 }
 
 cert_self_signed_auto() {
@@ -1268,7 +1306,7 @@ _cert_issue_standalone() {
     fi
 
     local rc=1
-    if certbot certonly --standalone -d "$domain" \
+    if _certbot_run certonly --standalone -d "$domain" \
         --agree-tos --email "$email" --no-eff-email --non-interactive; then
         rc=0
     fi
@@ -1320,13 +1358,14 @@ cmd_cert_issue() {
     else
         case $method in
             nginx)
-                if certbot certonly --nginx -d "$domain" --agree-tos --email "$email" \
+                if _certbot_run certonly --nginx -d "$domain" --agree-tos --email "$email" \
                     --no-eff-email --non-interactive; then
                     success_flag=true
                 else
                     # FIX: 域名还没建站时，nginx 插件大概率找不到匹配的 server 块而失败，
                     # 原来直接报错退出；现在自动回退到 standalone，避免用户申请失败
                     warn "Nginx 插件方式失败（该域名可能尚未建站，找不到匹配的 server 块），尝试回退到 Standalone 模式..."
+                    [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
                     _cert_issue_standalone "$domain" "$email" && success_flag=true
                 fi
                 ;;
@@ -1335,16 +1374,18 @@ cmd_cert_issue() {
                 # 原来的 /var/www/html 在域名尚未建站时，请求会被裸 IP 拦截块 444 掉，
                 # 验证文件永远无法被 Let's Encrypt 访问到，webroot 方式必然失败。
                 mkdir -p "${ACME_WEBROOT}/.well-known/acme-challenge"
-                if certbot certonly --webroot -w "$ACME_WEBROOT" -d "$domain" \
+                if _certbot_run certonly --webroot -w "$ACME_WEBROOT" -d "$domain" \
                     --agree-tos --email "$email" --no-eff-email --non-interactive; then
                     success_flag=true
                 else
                     warn "Webroot 方式失败，尝试回退到 Standalone 模式..."
+                    [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
                     _cert_issue_standalone "$domain" "$email" && success_flag=true
                 fi
                 ;;
             standalone)
-                _cert_issue_standalone "$domain" "$email" && success_flag=true
+                [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
+                    _cert_issue_standalone "$domain" "$email" && success_flag=true
                 ;;
             *) die "未知验证方式: $method" ;;
         esac
@@ -1358,6 +1399,7 @@ cmd_cert_issue() {
             warn "到期前（约 90 天）需要重新手动执行本次申请流程，或自行配置 --manual-auth-hook 实现自动化。"
         fi
     else
+        [[ $_CB_RATELIMIT -eq 1 ]] && _cert_ratelimit_die
         die "证书申请失败，未生成新证书。请检查域名解析是否已指向本机公网 IP、80 端口是否对外开放，并查看上方 Certbot 错误日志。"
     fi
 }
@@ -2014,7 +2056,10 @@ site_create_redirect() {
         # 裸 return 能共存：命中这个 location 的请求走这里放行，其余路径照样落到下面
         # 的 return 跳转，不影响原有跳转行为。443 端口块不需要加，HTTP-01 不会往这走。
         printf '%s\n' "$(acme_challenge_location_lines)"
+        # server 级别的 return 先于 location 执行，必须包进 location / 才不会盖掉 ACME 放行
+        echo "    location / {"
         _redirect_return "$code"
+        echo "    }"
         echo "}"
 
         if $has_ssl; then
@@ -3101,7 +3146,7 @@ _ensure_block_ip() {
     # 若文件已存在，检查内容是否与当前 nginx 能力匹配 且已包含 ACME 放行规则，
     # 否则重新生成（FIX: 旧版本文件没有 acme-challenge 例外，需要强制刷新一次）
     if [[ -f "$block_conf" ]] && [[ -L "$block_link" ]]; then
-        if grep -q "acme-challenge" "$block_conf"; then
+        if grep -q "acme-precedence-v2" "$block_conf"; then
             if $support_reject && grep -q "ssl_reject_handshake" "$block_conf"; then
                 return 0
             elif ! $support_reject && ! grep -q "ssl_reject_handshake" "$block_conf"; then
@@ -3119,6 +3164,7 @@ _ensure_block_ip() {
         # 新版：ssl_reject_handshake，无需证书
         cat > "$block_conf" <<BLOCKEOF
 # 自动生成 — 拦截裸 IP 访问，勿手动删除
+# acme-precedence-v2
 # 生成时间: $(date)
 server {
     listen 80 default_server;
@@ -3131,7 +3177,11 @@ server {
         root ${ACME_WEBROOT};
     }
 
-    return 444;
+    # 注意：server 级别的 return 在 rewrite 阶段执行，早于 location 匹配，
+    # 必须包进 location / 里，上面的 ACME 放行才会真正生效
+    location / {
+        return 444;
+    }
 }
 
 server {
@@ -3152,6 +3202,7 @@ BLOCKEOF
         if [[ -n "$fallback_cert" ]]; then
             cat > "$block_conf" <<BLOCKEOF
 # 自动生成 — 拦截裸 IP 访问，勿手动删除
+# acme-precedence-v2
 # 生成时间: $(date)
 server {
     listen 80 default_server;
@@ -3164,7 +3215,11 @@ server {
         root ${ACME_WEBROOT};
     }
 
-    return 444;
+    # 注意：server 级别的 return 在 rewrite 阶段执行，早于 location 匹配，
+    # 必须包进 location / 里，上面的 ACME 放行才会真正生效
+    location / {
+        return 444;
+    }
 }
 
 server {
@@ -3179,6 +3234,7 @@ BLOCKEOF
         else
             cat > "$block_conf" <<BLOCKEOF
 # 自动生成 — 拦截裸 IP 访问，勿手动删除
+# acme-precedence-v2
 # 生成时间: $(date)
 server {
     listen 80 default_server;
@@ -3191,7 +3247,11 @@ server {
         root ${ACME_WEBROOT};
     }
 
-    return 444;
+    # 注意：server 级别的 return 在 rewrite 阶段执行，早于 location 匹配，
+    # 必须包进 location / 里，上面的 ACME 放行才会真正生效
+    location / {
+        return 444;
+    }
 }
 BLOCKEOF
         fi
