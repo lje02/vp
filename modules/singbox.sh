@@ -722,6 +722,27 @@ EOF
 # （/usr/bin/sing-box + /etc/sing-box/config.json，与本脚本路径一致）。
 # 仓库不可用或系统不支持时，自动回退到手动下载 GitHub Release 二进制。
 # ============================================================
+# 快捷命令: sb。已被其他程序占用时不覆盖
+_is_own_script() { [[ -f "$1" ]] && grep -q '^manage_routing()' "$1"; }
+
+install_shortcut() {
+    local dst=/usr/local/bin/sb old=/usr/local/bin/ssb
+    if [[ -e "$dst" ]] && ! _is_own_script "$dst"; then
+        echo -e "${YELLOW}$dst 已被其他程序占用，未安装快捷命令${PLAIN}"; return 1
+    fi
+    if [[ ! "$0" -ef "$dst" ]]; then
+        _is_own_script "$0" && cp "$0" "$dst" && chmod +x "$dst" || return 1
+    fi
+    if _is_own_script "$old"; then rm -f "$old"; fi
+}
+
+remove_shortcut() {
+    local f
+    for f in /usr/local/bin/sb /usr/local/bin/ssb; do
+        if _is_own_script "$f"; then rm -f "$f"; fi
+    done
+}
+
 install_base() {
     echo -e "${GREEN}>>> 检测系统与安装方式...${PLAIN}"
     local method=""
@@ -785,7 +806,7 @@ EOF
     systemctl enable sing-box >/dev/null 2>&1
     init_config
 
-    [[ "$0" != "/usr/local/bin/ssb" ]] && cp "$0" /usr/local/bin/ssb && chmod +x /usr/local/bin/ssb
+    install_shortcut
     systemctl restart sing-box
 
     local VER; VER=$($SB_BIN version 2>/dev/null | awk '/version/{print $3}')
@@ -1887,8 +1908,8 @@ manage_routing() {
                 esac
 
                 echo -e "\n${CYAN}3. 目标出站:${PLAIN}"
-                echo "1) 粘贴链接 | 2) 手动输入 | 3) 自动优选 | 4) 手动选择组(固定用第一个，不轮询)"
-                read -r -p "选择 [1-4]: " out_mode
+                echo "1) 粘贴链接 | 2) 手动输入 | 3) 自动优选"
+                read -r -p "选择 [1-3]: " out_mode
                 OUT_TAG="route-out-$(date +%s)"; OUT_JSON=""
 
                 if [[ "$out_mode" == "1" ]]; then
@@ -1916,21 +1937,16 @@ manage_routing() {
                     esac
                     OUT_JSON=$(link_to_outbound_json "$OUT_TAG")
 
-                elif [[ "$out_mode" == "3" || "$out_mode" == "4" ]]; then
+                elif [[ "$out_mode" == "3" ]]; then
                     echo -e "\n${YELLOW}选择代理成员:${PLAIN}"
                     _base_tags | cat -n
                     read -r -p "序号 (逗号隔开): " m_idxs
                     local MEMBER_TAGS
                     MEMBER_TAGS=$(_pick_base_tags "$m_idxs") || { echo -e "${RED}✘ 序号无效${PLAIN}"; pause; continue; }
                     OUT_TAG="group-out-$(date +%s)"
-                    if [[ "$out_mode" == "3" ]]; then
-                        OUT_JSON=$(jq -n --arg t "$OUT_TAG" --argjson m "$MEMBER_TAGS" \
-                            '{"type":"urltest","tag":$t,"outbounds":$m,
-                              "url":"https://www.gstatic.com/generate_204","interval":"3m0s"}')
-                    else
-                        OUT_JSON=$(jq -n --arg t "$OUT_TAG" --argjson m "$MEMBER_TAGS" \
-                            '{"type":"selector","tag":$t,"outbounds":$m}')
-                    fi
+                    OUT_JSON=$(jq -n --arg t "$OUT_TAG" --argjson m "$MEMBER_TAGS" \
+                        '{"type":"urltest","tag":$t,"outbounds":$m,
+                          "url":"https://www.gstatic.com/generate_204","interval":"3m0s"}')
                 fi
 
                 # [F13] 写入前保护：OUT_JSON 不能为空
@@ -1987,10 +2003,10 @@ manage_routing() {
                 echo -e "\n${YELLOW}[落地节点] 决定出口 IP:${PLAIN}"
                 [[ -z "$(_base_tags)" ]] && echo -e "${RED}✘ 无可用出站节点，请先添加${PLAIN}" && pause && continue
                 _base_tags | cat -n
-                echo "  落地模式: A) 单节点  B) 自动优选  C) 手动选择组(固定用第一个)"
+                echo "  落地模式: A) 单节点  B) 自动优选"
                 local land_mode LAND_TAGS
-                read -r -p "  [A/B/C]: " land_mode; land_mode=${land_mode^^}
-                [[ "$land_mode" =~ ^[ABC]$ ]] || { echo -e "${RED}无效${PLAIN}"; pause; continue; }
+                read -r -p "  [A/B]: " land_mode; land_mode=${land_mode^^}
+                [[ "$land_mode" =~ ^[AB]$ ]] || { echo -e "${RED}无效${PLAIN}"; pause; continue; }
                 read -r -p "  序号 (组模式用逗号隔开): " m_idxs
                 LAND_TAGS=$(_pick_base_tags "$m_idxs") || { echo -e "${RED}✘ 序号无效${PLAIN}"; pause; continue; }
                 local n_land; n_land=$(echo "$LAND_TAGS" | jq length)
@@ -2048,7 +2064,7 @@ manage_routing() {
                     | [range($land|length) as $i | $c.outbounds[] | select(.tag == $land[$i])
                        | .tag = "\($p)-land\($i+1)" | .detour = "\($p)-hop1"] as $l
                     | (if $mode == "A" then [] else
-                        [{type: (if $mode == "B" then "urltest" else "selector" end), tag: "\($p)-group", outbounds: [$l[].tag]}] end) as $g
+                        [{type: "urltest", tag: "\($p)-group", outbounds: [$l[].tag]}] end) as $g
                     | (if $mode == "A" then $l[0].tag else $g[0].tag end) as $exit
                     | .outbounds += ($h + $l + $g)
                     # 替换该入站的旧链路；链路是兜底规则，放在分流规则之后
@@ -2682,7 +2698,7 @@ while true; do
                 fi
                 rm -f /etc/systemd/system/sing-box.service
                 systemctl daemon-reload
-                rm -f /usr/local/bin/ssb /usr/local/bin/sing-box
+                remove_shortcut; rm -f /usr/local/bin/sing-box
                 rm -rf /etc/sing-box
                 echo -e "${GREEN}✔ 已彻底卸载${PLAIN}"; exit 0
             fi ;;
