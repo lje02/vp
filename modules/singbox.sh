@@ -1155,8 +1155,67 @@ add_node() {
             refresh_sub
             echo -e "${GREEN}✔ 节点添加成功！${PLAIN}"
             echo -e "分享链接:\n${BLUE}$LINK${PLAIN}"
+            [[ -n "$LINK" ]] && export_client_json "$TAG"
         fi
     fi
+    pause
+}
+
+# ==============================================================
+# 客户端配置导出 (sing-box >= 1.12)
+# ==============================================================
+CLIENT_DIR="/etc/sing-box/client"
+
+# 证书自签名 (签发者=主体) 输出 1，否则 0
+_insecure_flag() {
+    local crt iss sub
+    crt=$(echo "$1" | jq -r '.tls.certificate_path // ""')
+    [[ -f "$crt" ]] || { echo 0; return; }
+    iss=$(openssl x509 -in "$crt" -noout -issuer_hash 2>/dev/null)
+    sub=$(openssl x509 -in "$crt" -noout -subject_hash 2>/dev/null)
+    [[ -n "$iss" && "$iss" == "$sub" ]] && echo 1 || echo 0
+}
+
+# SNI 来源依次为: 服务端配置 -> 原分享链接 -> 证书 CN
+_node_sni() {
+    local v crt
+    v=$(echo "$1" | jq -r '.tls.server_name // ""')
+    [[ -z "$v" && -f "$LINK_DIR/$2.link" ]] && v=$(grep -oP '(?<=[?&]sni=)[^&#]+' "$LINK_DIR/$2.link" | head -n1)
+    if [[ -z "$v" ]]; then
+        crt=$(echo "$1" | jq -r '.tls.certificate_path // ""')
+        [[ -f "$crt" ]] && v=$(openssl x509 -in "$crt" -noout -subject -nameopt multiline 2>/dev/null | awk -F'= ' '/commonName/{print $2; exit}')
+    fi
+    echo "$v"
+}
+
+export_client_json() {
+    local tag=$1 out file
+    [[ -f "$LINK_DIR/${tag}.link" ]] || { echo -e "${YELLOW}未找到 $tag 的分享链接，无法导出客户端配置${PLAIN}"; return 1; }
+    parse_proxy_link "$(head -n1 "$LINK_DIR/${tag}.link")"
+    out=$(link_to_outbound_json "proxy") && [[ -n "$out" ]] || { echo -e "${RED}✘ 客户端配置生成失败${PLAIN}"; return 1; }
+    mkdir -p "$CLIENT_DIR" && chmod 700 "$CLIENT_DIR"
+    file="$CLIENT_DIR/${tag}.json"
+    ( umask 077; jq -n --argjson p "$out" '{
+      log:{level:"info"},
+      dns:{servers:[{type:"https",tag:"remote",server:"1.1.1.1",detour:"proxy"},{type:"local",tag:"local"}],final:"remote"},
+      inbounds:[{type:"tun",tag:"tun-in",address:["172.19.0.1/30"],auto_route:true,strict_route:true}],
+      outbounds:[$p,{type:"direct",tag:"direct"}],
+      route:{rules:[{action:"sniff"},{protocol:"dns",action:"hijack-dns"},{ip_is_private:true,outbound:"direct"}],
+             final:"proxy",auto_detect_interface:true,default_domain_resolver:"local"}
+    }' > "$file" ) || return 1
+    echo -e "${GREEN}✔ 客户端配置已导出: $file${PLAIN}"
+}
+
+export_client_menu() {
+    local count idx tag
+    count=$(jq '.inbounds | length' "$CONFIG_FILE")
+    if [[ "$count" -eq 0 ]]; then echo "暂无入站节点"; pause; return; fi
+    jq -r '.inbounds[] | "Tag: \(.tag) | Type: \(.type) | Port: \(.listen_port)"' "$CONFIG_FILE" | cat -n
+    read -r -p "请选择序号 (q返回): " idx
+    [[ "$idx" == "q" ]] && return
+    if ! validate_index "$idx" "$count"; then pause; return; fi
+    tag=$(jq -r ".inbounds[$((idx-1))].tag" "$CONFIG_FILE")
+    export_client_json "$tag" && cat "$CLIENT_DIR/${tag}.json"
     pause
 }
 
@@ -1187,8 +1246,10 @@ manage_configs() {
         echo -e "${BLUE}$(cat "$LINK_DIR/${TAG}.link")${PLAIN}"
     else
         echo -e "${RED}未找到持久化链接文件，尝试从配置生成...${PLAIN}"
-        SNI=$(echo "$CONF" | jq -r '.tls.server_name // ""')
-        HOST=${SNI:-$IP}
+        SNI=$(_node_sni "$CONF" "$TAG")
+        local SELF; SELF=$(_insecure_flag "$CONF")
+        # 自签名证书连接 IP，正规证书连接域名
+        if [[ "$SELF" == "1" || -z "$SNI" ]]; then HOST=$IP; else HOST=$SNI; fi
         case $TYPE in
             vless)
                 local UUID; UUID=$(echo "$CONF" | jq -r '.users[0].uuid')
@@ -1204,7 +1265,7 @@ manage_configs() {
                 local UUID PASS
                 UUID=$(echo "$CONF" | jq -r '.users[0].uuid')
                 PASS=$(echo "$CONF" | jq -r '.users[0].password')
-                echo -e "${BLUE}tuic://$UUID:$PASS@$HOST:$PORT?congestion_control=bbr&sni=$SNI&alpn=h3#$TAG${PLAIN}" ;;
+                echo -e "${BLUE}tuic://$UUID:$PASS@$HOST:$PORT?congestion_control=bbr&sni=$SNI&alpn=h3&allow_insecure=$SELF#$TAG${PLAIN}" ;;
             hysteria2)
                 local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password')
                 local OBFS_T OBFS_P OBFS_Q=""
@@ -1212,7 +1273,7 @@ manage_configs() {
                 OBFS_P=$(echo "$CONF" | jq -r '.obfs.password // ""')
                 [[ -n "$OBFS_T" ]] && OBFS_Q="&obfs=${OBFS_T}&obfs-password=${OBFS_P}"
                 [[ -f "$HOP_DIR/${TAG}.range" ]] && OBFS_Q="${OBFS_Q}&mport=$(cat "$HOP_DIR/${TAG}.range")"
-                echo -e "${BLUE}hysteria2://$PASS@$HOST:$PORT?sni=$SNI${OBFS_Q}#$TAG${PLAIN}" ;;
+                echo -e "${BLUE}hysteria2://$PASS@$HOST:$PORT?sni=$SNI&insecure=$SELF${OBFS_Q}#$TAG${PLAIN}" ;;
             shadowsocks)
                 local METHOD PASS
                 METHOD=$(echo "$CONF" | jq -r .method)
@@ -1220,25 +1281,21 @@ manage_configs() {
                 echo -e "${BLUE}ss://$(_ss_userinfo "$METHOD" "$PASS")@$IP:$PORT#$TAG${PLAIN}" ;;
             anytls)
                 local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password // ""')
-                local INS;  INS=$(echo  "$CONF" | jq -r '.tls.insecure // false')
-                local IV=0; [[ "$INS" == "true" ]] && IV=1
                 if [[ -n "$(echo "$CONF" | jq -r '.tls.reality.short_id[0] // ""')" ]]; then
                     echo -e "${RED}Reality 节点公钥 (pbk) 未存储于 config.json。${PLAIN}"
                     echo -e "${YELLOW}请查看 $LINK_DIR/${TAG}.link，或删除重建该节点。${PLAIN}"
                 else
-                    echo -e "${BLUE}anytls://$PASS@$HOST:$PORT?sni=$SNI&insecure=$IV#$TAG${PLAIN}"
+                    echo -e "${BLUE}anytls://$PASS@$HOST:$PORT?sni=$SNI&insecure=$SELF#$TAG${PLAIN}"
                 fi ;;
             http)
                 local USER PASS
                 USER=$(echo "$CONF" | jq -r '.users[0].username // ""')
                 PASS=$(echo "$CONF" | jq -r '.users[0].password // ""')
-                [[ -n "$USER" ]] && echo -e "${BLUE}https://$USER:$PASS@$HOST:$PORT#$TAG${PLAIN}" \
+                [[ -n "$USER" ]] && echo -e "${BLUE}https://$USER:$PASS@$HOST:$PORT?security=tls&sni=$SNI&allowInsecure=$SELF#$TAG${PLAIN}" \
                                  || echo -e "${BLUE}https://$HOST:$PORT#$TAG${PLAIN}" ;;
             trojan)
                 local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password // ""')
-                local INS;  INS=$(echo  "$CONF" | jq -r '.tls.insecure // false')
-                local IV=0; [[ "$INS" == "true" ]] && IV=1
-                echo -e "${BLUE}trojan://$PASS@$HOST:$PORT?security=tls&sni=$SNI&allowInsecure=$IV#$TAG${PLAIN}" ;;
+                echo -e "${BLUE}trojan://$PASS@$HOST:$PORT?security=tls&sni=$SNI&allowInsecure=$SELF#$TAG${PLAIN}" ;;
             *) echo -e "${RED}暂不支持该协议 ($TYPE) 的链接还原${PLAIN}" ;;
         esac
     fi
@@ -1292,7 +1349,7 @@ edit_node() {
                     "$CONFIG_FILE" > "$_TMP_JSON"
             else
                 local AUTH_PATH='["users",0,"uuid"]'
-                [[ "$TYPE" =~ ^(trojan|hysteria2|http)$ ]] && AUTH_PATH='["users",0,"password"]'
+                [[ "$TYPE" =~ ^(trojan|hysteria2|http|anytls|socks)$ ]] && AUTH_PATH='["users",0,"password"]'
                 [[ "$TYPE" == "shadowsocks" ]]              && AUTH_PATH='["password"]'
                 read -r -p "新凭证: " NEW_AUTH; [[ -z "$NEW_AUTH" ]] && return
                 make_tmp
@@ -1321,7 +1378,7 @@ edit_node() {
                 del(.inbounds[] | select(.tag == $tag))
             ' "$CONFIG_FILE" > "$_TMP_JSON"
             if save_and_restart; then
-                rm -f "$LINK_DIR/${TAG}.link"
+                rm -f "$LINK_DIR/${TAG}.link" "$CLIENT_DIR/${TAG}.json"
                 _hop_remove "$TAG"
                 refresh_sub
                 echo -e "${GREEN}✔ 节点及关联路由已删除${PLAIN}"
@@ -1339,7 +1396,8 @@ edit_node() {
             [[ -z "$CONF" ]] && pause && return
             PORT=$(echo "$CONF" | jq -r .listen_port)
             IP=$(get_ip)
-            SNI=$(echo "$CONF" | jq -r '.tls.server_name // ""')
+            SNI=$(_node_sni "$CONF" "$TAG")
+            local SELF; SELF=$(_insecure_flag "$CONF")
 
             case $TYPE in
                 vless)
@@ -1363,13 +1421,13 @@ edit_node() {
                     fi ;;
                 trojan)
                     local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password')
-                    NEW_LINK="trojan://$PASS@$IP:$PORT?security=tls&sni=$SNI&allowInsecure=1#$TAG" ;;
+                    NEW_LINK="trojan://$PASS@$IP:$PORT?security=tls&sni=$SNI&allowInsecure=$SELF#$TAG" ;;
                 hysteria2)
                     local PASS OT OP OLD_INS="" HQ
                     PASS=$(echo "$CONF" | jq -r '.users[0].password')
                     [[ -f "$LINK_DIR/${TAG}.link" ]] && \
                         OLD_INS=$(grep -oP '(?<=insecure=)[^&#]+' "$LINK_DIR/${TAG}.link" 2>/dev/null | head -n1)
-                    HQ="sni=$SNI&insecure=${OLD_INS:-1}"
+                    HQ="sni=$SNI&insecure=${OLD_INS:-$SELF}"
                     OT=$(echo "$CONF" | jq -r '.obfs.type // ""'); OP=$(echo "$CONF" | jq -r '.obfs.password // ""')
                     [[ -n "$OT" ]] && HQ="${HQ}&obfs=${OT}&obfs-password=${OP}"
                     if [[ -f "$HOP_DIR/${TAG}.range" ]]; then
@@ -1382,7 +1440,26 @@ edit_node() {
                     local UUID PASS
                     UUID=$(echo "$CONF" | jq -r '.users[0].uuid')
                     PASS=$(echo "$CONF" | jq -r '.users[0].password')
-                    NEW_LINK="tuic://$UUID:$PASS@$IP:$PORT?congestion_control=bbr&sni=$SNI&alpn=h3&allow_insecure=1#$TAG" ;;
+                    NEW_LINK="tuic://$UUID:$PASS@$IP:$PORT?congestion_control=bbr&sni=$SNI&alpn=h3&allow_insecure=$SELF#$TAG" ;;
+                anytls)
+                    local PASS; PASS=$(echo "$CONF" | jq -r '.users[0].password')
+                    local SID;  SID=$(echo "$CONF" | jq -r '.tls.reality.short_id[0] // ""')
+                    if [[ -n "$SID" ]]; then
+                        local PBK; PBK=$(grep -oP '(?<=pbk=)[^&#]+' "$LINK_DIR/${TAG}.link" 2>/dev/null | head -n1)
+                        [[ -n "$PBK" ]] && NEW_LINK="anytls://$PASS@$IP:$PORT?security=reality&sni=$SNI&fp=chrome&pbk=$PBK&sid=$SID&type=tcp#$TAG"
+                    else
+                        NEW_LINK="anytls://$PASS@$IP:$PORT?sni=$SNI&insecure=$SELF#$TAG"
+                    fi ;;
+                http)
+                    local USER PASS
+                    USER=$(echo "$CONF" | jq -r '.users[0].username')
+                    PASS=$(echo "$CONF" | jq -r '.users[0].password')
+                    NEW_LINK="https://$USER:$PASS@$IP:$PORT?security=tls&sni=$SNI&allowInsecure=$SELF#$TAG" ;;
+                socks)
+                    local USER PASS
+                    USER=$(echo "$CONF" | jq -r '.users[0].username')
+                    PASS=$(echo "$CONF" | jq -r '.users[0].password')
+                    NEW_LINK="socks5://$USER:$PASS@$IP:$PORT#$TAG" ;;
                 shadowsocks)
                     local METHOD PASS
                     METHOD=$(echo "$CONF" | jq -r .method)
@@ -1392,6 +1469,7 @@ edit_node() {
             if [[ -n "$NEW_LINK" ]]; then
                 echo "$NEW_LINK" > "$LINK_DIR/${TAG}.link"
                 echo -e "新分享链接:\n${BLUE}$NEW_LINK${PLAIN}"
+                export_client_json "$TAG"
             fi
         fi
     fi
@@ -1463,6 +1541,10 @@ parse_proxy_link() {
         fi
         R_ADDR=$(echo "$host_port" | cut -d':' -f1)
         R_PORT=$(echo "$host_port" | cut -d':' -f2)
+        qs=$(echo "$content" | grep -o '?.*' | cut -c2-)
+        R_SNI=$(_qs_get "$qs" "sni")
+        local ins; ins=$(_qs_get "$qs" "allowInsecure")
+        [[ "$ins" == "1" || "$ins" == "true" ]] && R_TLS_INSECURE="1"
 
     elif [[ "$link" =~ ^vless:// ]]; then
         hop_type=4
@@ -1710,7 +1792,37 @@ link_to_outbound_json() {
             ;;
         *) echo ""; return 1 ;;
     esac
+    if [[ "$hop_type" == "3" && -n "$R_SNI" ]]; then
+        json=$(echo "$json" | jq --arg s "$R_SNI" '.tls.server_name = $s')
+    fi
     echo "$json"
+}
+
+# 可作为成员/落地的普通节点（不含组和链路副本）
+_base_tags() {
+    jq -r '.outbounds[] | select((.type|IN("direct","dns","block","urltest","selector")|not) and (.tag|startswith("chain-")|not)) | .tag' "$CONFIG_FILE"
+}
+
+# "1,3" -> 标签 JSON 数组；任一序号无效则返回 1
+_pick_base_tags() {
+    local i t tags=()
+    for i in $(echo "$1" | tr ',' ' '); do
+        [[ "$i" =~ ^[1-9][0-9]*$ ]] || return 1
+        t=$(_base_tags | sed -n "${i}p"); [[ -n "$t" ]] || return 1
+        tags+=("$t")
+    done
+    [[ ${#tags[@]} -gt 0 ]] || return 1
+    printf '%s\n' "${tags[@]}" | jq -R . | jq -s -c .
+}
+
+# 删除脚本生成且已无人引用的出站（读 stdin，写 stdout）
+_gc_outbounds() {
+    jq 'def managed: .tag | test("^(route-out-|group-out-|chain-|land-|hop[0-9]+-)");
+        . as $c
+        | def step: . as $s | ($s + [$c.outbounds[] | select(.tag as $t | $s | index($t)) | (.detour // empty), ((.outbounds // [])[])]) | unique;
+          (([$c.route.rules[]?.outbound // empty] + [$c.route.final // empty] + [$c.outbounds[] | select(managed|not) | .tag]) | unique
+           | until((step|length) == length; step)) as $keep
+        | $c | .outbounds |= map(select((managed|not) or (.tag as $t | $keep | index($t))))'
 }
 
 manage_routing() {
@@ -1729,7 +1841,7 @@ manage_routing() {
         echo -e "\n${CYAN}--- 链式代理与跳板 ---${PLAIN}"
         echo " 4. 添加跳转节点 (链式代理)"
         echo " 5. 查看当前活跃链式链路"
-        echo " 6. 重置入站规则 (恢复直连)"
+        echo " 6. 移除链式链路 (保留分流规则)"
         echo "------------------------------------------------"
         echo " 0. 返回主菜单"
         echo "------------------------------------------------"
@@ -1757,11 +1869,11 @@ manage_routing() {
                 fi
 
                 echo -e "\n${CYAN}2. 匹配目标:${PLAIN}"
-                echo "1) 全部流量 | 2) 域名 | 3) GeoSite | 4) IP/CIDR"
+                echo "1) 全部流量 | 2) 域名(含子域名) | 3) GeoSite | 4) IP/CIDR"
                 read -r -p "选择 [1-4]: " target_type
                 local RULE_PART="{}" RS_JSON="[]"
                 case $target_type in
-                    2) read -r -p "域名: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"domain":.}' -c) ;;
+                    2) read -r -p "域名: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"domain_suffix":.}' -c) ;;
                     3) # [v2.5] geosite 字段已在 sing-box 1.12.0 移除，改用 SagerNet/sing-geosite 的远程规则集
                        read -r -p "GeoSite 名称 (如 netflix,openai，逗号隔开): " val
                        val=$(echo "$val" | tr -d ' ')
@@ -1770,10 +1882,12 @@ manage_routing() {
                        RS_JSON=$(echo "$val" | tr ',' '\n' | awk NF | jq -R '{"type":"remote","tag":("geosite-"+.),"format":"binary","url":("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-"+.+".srs")}' | jq -s -c .)
                        RULE_PART=$(echo "$RS_JSON" | jq -c '{"rule_set":[.[].tag]}') ;;
                     4) read -r -p "IP/CIDR: " val; RULE_PART=$(echo "$val" | tr ',' '\n' | jq -R . | jq -s '{"ip_cidr":.}' -c) ;;
+                    1) ;;
+                    *) echo -e "${RED}无效选择${PLAIN}"; pause; continue ;;
                 esac
 
                 echo -e "\n${CYAN}3. 目标出站:${PLAIN}"
-                echo "1) 粘贴链接 | 2) 手动输入 | 3) 自动优选 | 4) 轮询分流"
+                echo "1) 粘贴链接 | 2) 手动输入 | 3) 自动优选 | 4) 手动选择组(固定用第一个，不轮询)"
                 read -r -p "选择 [1-4]: " out_mode
                 OUT_TAG="route-out-$(date +%s)"; OUT_JSON=""
 
@@ -1804,16 +1918,10 @@ manage_routing() {
 
                 elif [[ "$out_mode" == "3" || "$out_mode" == "4" ]]; then
                     echo -e "\n${YELLOW}选择代理成员:${PLAIN}"
-                    local ob_count
-                    ob_count=$(jq '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] | length' "$CONFIG_FILE")
-                    jq -r '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] |
-                        keys[] as $i | "\($i+1)) [\(.[$i].type)] \(.[$i].tag)"' "$CONFIG_FILE"
+                    _base_tags | cat -n
                     read -r -p "序号 (逗号隔开): " m_idxs
-                    [[ -z "$m_idxs" ]] && continue
                     local MEMBER_TAGS
-                    MEMBER_TAGS=$(echo "$m_idxs" | tr ',' '\n' | while read -r i; do
-                        jq -r ".outbounds[$((i-1))].tag" "$CONFIG_FILE"
-                    done | jq -R . | jq -s . -c)
+                    MEMBER_TAGS=$(_pick_base_tags "$m_idxs") || { echo -e "${RED}✘ 序号无效${PLAIN}"; pause; continue; }
                     OUT_TAG="group-out-$(date +%s)"
                     if [[ "$out_mode" == "3" ]]; then
                         OUT_JSON=$(jq -n --arg t "$OUT_TAG" --argjson m "$MEMBER_TAGS" \
@@ -1833,320 +1941,152 @@ manage_routing() {
                     '. + {"outbound":$ot} + (if $it != null then {"inbound":$it} else {} end)' -c)
 
                 make_tmp
-                jq --argjson out_obj "$OUT_JSON" --argjson rule_obj "$RULE_JSON" --argjson rs "$RS_JSON" \
-                   '.outbounds += [$out_obj] | .route.rules = [$rule_obj] + .route.rules
-                    | . as $c | (if ($rs|length)>0 then .route.rule_set = (($c.route.rule_set // []) + [$rs[] | select(.tag as $t | (($c.route.rule_set // []) | map(.tag) | index($t)) == null)]) else . end)' \
+                jq --argjson out_obj "$OUT_JSON" --argjson rule_obj "$RULE_JSON" --argjson rs "$RS_JSON" --arg all "$target_type" \
+                   '.outbounds += [$out_obj]
+                    | ([.route.rules[]? | select(. != {"action":"sniff"})]) as $old
+                    | .route.rules = [{"action":"sniff"}] + (def is_all: (del(.inbound,.outbound) == {}); if $all == "1" then [$old[]|select(is_all|not)] + [$rule_obj] + [$old[]|select(is_all)] else [$rule_obj] + $old end)
+                    | if ($rs|length) > 0 then .route.rule_set = (((.route.rule_set // []) + $rs) | unique_by(.tag)) else . end' \
                    "$CONFIG_FILE" > "$_TMP_JSON"
                 save_and_restart && echo -e "${GREEN}✔ 分流规则添加成功！${PLAIN}" \
                                  || echo -e "${RED}✖ 规则添加失败（详见上方错误信息）！${PLAIN}"
                 pause ;;
 
             2) # 查看规则
-                echo -e "\n${CYAN}当前分流规则:${PLAIN}"
-                jq -r '.route.rules | keys[] as $i |
-                    "\($i+1)) [入站: \(.[$i].inbound // "全部")] -> [出站: \(.[$i].outbound)]"' "$CONFIG_FILE"
+                echo -e "\n${CYAN}当前分流规则 (按匹配顺序):${PLAIN}"
+                jq -r '[.route.rules[]? | select(.outbound)] | to_entries[] | .value as $r |
+                    "\(.key+1)) 入站: \($r.inbound // "全部" | tostring) | 匹配: \($r | del(.inbound,.outbound,.action) | if . == {} then "全部流量" else tostring end) -> \($r.outbound)"' "$CONFIG_FILE"
                 pause ;;
 
-            3) # 删除规则 — [F16] 用 map+index 替代 del($idxs[])，兼容性更好
-                echo -e "\n${YELLOW}删除分流规则序号 (all=全部):${PLAIN}"
-                jq -r '.route.rules | keys[] as $i | "\($i+1)) \(.[$i].outbound)"' "$CONFIG_FILE"
+            3) # 删除规则
+                echo -e "\n${YELLOW}删除分流规则序号 (逗号隔开, all=全部):${PLAIN}"
+                jq -r '[.route.rules[]? | select(.outbound)] | to_entries[] | "\(.key+1)) \(.value.inbound // "全部" | tostring) -> \(.value.outbound)"' "$CONFIG_FILE"
                 read -r -p "> " d_choice
-
-                local T1; T1=$(make_safe_tmp)
-                local T2; T2=$(make_safe_tmp)
-
-                if [[ "$d_choice" == "all" ]]; then
-                    jq '.route.rules = [] |
-                        .outbounds |= map(select(
-                            .tag | (startswith("route-out-") or startswith("group-out-")) | not))' \
-                        "$CONFIG_FILE" > "$T1" && mv "$T1" "$CONFIG_FILE" && rm -f "$T2"
-                else
-                    # 转为0-based索引数组
-                    local del_idxs
-                    del_idxs=$(echo "$d_choice" | tr ',' '\n' | \
-                        grep -E '^[0-9]+$' | awk '{print $1-1}' | jq -R . | jq -s .)
-                    jq --argjson dels "$del_idxs" \
-                        '.route.rules = [.route.rules | to_entries[] |
-                            select(.key as $k | ($dels | index($k)) == null) | .value]' \
-                        "$CONFIG_FILE" > "$T1"
-                    # 清理不再被规则引用的 route-out/group-out 出站
-                    jq '.outbounds |= map(select(
-                        ((.tag | (startswith("route-out-") or startswith("group-out-"))) | not) or
-                        (.tag as $t | any(.route.rules[]; .outbound == $t))
-                    ))' "$T1" > "$T2" && rm -f "$T1"
-                    if $SB_BIN check -c "$T2" > /dev/null 2>&1; then
-                        mv "$T2" "$CONFIG_FILE"
-                    else
-                        echo -e "${RED}✖ 语法检查失败，已取消！${PLAIN}"
-                        rm -f "$T2"; pause; continue
-                    fi
-                fi
-                systemctl restart sing-box && echo -e "${GREEN}✔ 规则已更新${PLAIN}"
+                [[ "$d_choice" == "all" || "$d_choice" =~ ^[0-9]+(,[0-9]+)*$ ]] || continue
+                make_tmp
+                jq --arg d "$d_choice" '
+                    ([.route.rules[]? | select(.outbound)]) as $r
+                    | (if $d == "all" then [] else ($d | split(",") | map(tonumber - 1)) as $del
+                       | [$r | to_entries[] | select(.key as $k | $del | index($k) | not) | .value] end) as $left
+                    | .route.rules = [.route.rules[]? | select(.outbound | not)] + $left' \
+                   "$CONFIG_FILE" | _gc_outbounds > "$_TMP_JSON"
+                save_and_restart && echo -e "${GREEN}✔ 规则已更新${PLAIN}"
                 pause ;;
 
             4) # 链式代理
                 clear
                 echo -e "${YELLOW}━━━ 链式代理配置 ━━━${PLAIN}"
-                echo -e "${CYAN}架构: 入站 ──▶ 跳板1 ──▶ [跳板2…] ──▶ 落地组 ──▶ 互联网${PLAIN}\n"
+                echo -e "${CYAN}流量路径: 客户端 → 本机入站 → 跳板(可多个) → 落地(出口 IP) → 目标网站${PLAIN}\n"
 
-                # 步骤1：选入站
-                echo -e "${YELLOW}[步骤1] 选择入站:${PLAIN}"
                 local in_count; in_count=$(jq '.inbounds | length' "$CONFIG_FILE")
                 [[ "$in_count" -eq 0 ]] && echo -e "${RED}无入站配置${PLAIN}" && pause && continue
-                jq -r '.inbounds | keys[] as $i |
-                    "  \($i+1)) \(.[$i].tag)  [\(.[$i].type):\(.[$i].listen_port)]"' "$CONFIG_FILE"
-                read -r -p "序号: " idx; [[ -z "$idx" ]] && continue
+                jq -r '.inbounds | to_entries[] | "  \(.key+1)) \(.value.tag)  [\(.value.type):\(.value.listen_port)]"' "$CONFIG_FILE"
+                read -r -p "入站序号: " idx; [[ -z "$idx" ]] && continue
                 if ! validate_index "$idx" "$in_count"; then pause; continue; fi
                 LOCAL_TAG=$(jq -r ".inbounds[$((idx-1))].tag" "$CONFIG_FILE")
-                echo -e "  ✔ 入站: ${GREEN}$LOCAL_TAG${PLAIN}\n"
 
-                # 步骤2：落地节点
-                echo -e "${YELLOW}[步骤2] 配置落地节点（无 detour）:${PLAIN}"
-                _list_base_outbounds() {
-                    jq -r '[.outbounds[] | select(
-                        .type!="direct" and .type!="dns" and
-                        .type!="block" and .type!="urltest" and .type!="selector"
-                    )] | keys[] as $i |
-                    "  \($i+1)) [\(.[$i].type)] \(.[$i].tag)  \(.[$i].server // ""):\(.[$i].server_port // "")"' "$CONFIG_FILE"
-                }
-                _count_base_outbounds() {
-                    jq '[.outbounds[] | select(
-                        .type!="direct" and .type!="dns" and
-                        .type!="block" and .type!="urltest" and .type!="selector"
-                    )] | length' "$CONFIG_FILE"
-                }
-                _get_base_ob_tag() {
-                    jq -r "[.outbounds[] | select(
-                        .type!=\"direct\" and .type!=\"dns\" and
-                        .type!=\"block\" and .type!=\"urltest\" and .type!=\"selector\"
-                    )] | .[$(($1-1))].tag" "$CONFIG_FILE"
-                }
-
-                local base_out_count; base_out_count=$(_count_base_outbounds)
-                [[ "$base_out_count" -eq 0 ]] && echo -e "${RED}✘ 无可用出站节点，请先添加${PLAIN}" && pause && continue
-                _list_base_outbounds
-
-                echo -e "\n  落地模式: A) 单节点  B) 自动优选  C) 轮询"
+                echo -e "\n${YELLOW}[落地节点] 决定出口 IP:${PLAIN}"
+                [[ -z "$(_base_tags)" ]] && echo -e "${RED}✘ 无可用出站节点，请先添加${PLAIN}" && pause && continue
+                _base_tags | cat -n
+                echo "  落地模式: A) 单节点  B) 自动优选  C) 手动选择组(固定用第一个)"
+                local land_mode LAND_TAGS
                 read -r -p "  [A/B/C]: " land_mode; land_mode=${land_mode^^}
+                [[ "$land_mode" =~ ^[ABC]$ ]] || { echo -e "${RED}无效${PLAIN}"; pause; continue; }
+                read -r -p "  序号 (组模式用逗号隔开): " m_idxs
+                LAND_TAGS=$(_pick_base_tags "$m_idxs") || { echo -e "${RED}✘ 序号无效${PLAIN}"; pause; continue; }
+                local n_land; n_land=$(echo "$LAND_TAGS" | jq length)
+                if [[ "$land_mode" == "A" && "$n_land" -ne 1 ]] || [[ "$land_mode" != "A" && "$n_land" -lt 2 ]]; then
+                    echo -e "${RED}单节点模式选 1 个，组模式至少选 2 个${PLAIN}"; pause; continue; fi
 
-                local LAND_FINAL_TAG="" LAND_NEW_JSON="" member_tags_arr=()
-
-                case "$land_mode" in
-                    A)
-                        read -r -p "  序号: " l_idx
-                        if ! validate_index "$l_idx" "$base_out_count"; then pause; continue; fi
-                        LAND_FINAL_TAG=$(_get_base_ob_tag "$l_idx")
-                        echo -e "  ✔ 落地: ${GREEN}$LAND_FINAL_TAG${PLAIN}" ;;
-                    B|C)
-                        read -r -p "  序号 (逗号隔开，≥2个): " m_idxs; [[ -z "$m_idxs" ]] && continue
-                        local bad=0
-                        while IFS= read -r mi; do
-                            mi=$(echo "$mi" | tr -d ' ')
-                            if ! validate_index "$mi" "$base_out_count" 2>/dev/null; then
-                                echo -e "${RED}  序号 $mi 无效${PLAIN}"; bad=1; break; fi
-                            member_tags_arr+=( "$(_get_base_ob_tag "$mi")" )
-                        done < <(echo "$m_idxs" | tr ',' '\n')
-                        [[ "$bad" -eq 1 ]] && pause && continue
-                        [[ ${#member_tags_arr[@]} -lt 2 ]] && echo -e "${RED}  至少选 2 个${PLAIN}" && pause && continue
-                        local MEMBER_JSON
-                        MEMBER_JSON=$(printf '%s\n' "${member_tags_arr[@]}" | jq -R . | jq -s .)
-                        LAND_FINAL_TAG="land-$(date +%s)"
-                        if [[ "$land_mode" == "B" ]]; then
-                            read -r -p "  测速 URL (回车默认): " test_url; test_url=${test_url:-"https://www.gstatic.com/generate_204"}
-                            read -r -p "  间隔 (回车=3m): " test_iv; test_iv=${test_iv:-"3m0s"}
-                            read -r -p "  容差 ms (回车=50): " tol; tol=${tol:-50}
-                            [[ ! "$tol" =~ ^[0-9]+$ ]] && tol=50
-                            LAND_NEW_JSON=$(jq -n \
-                                --arg t "$LAND_FINAL_TAG" --argjson m "$MEMBER_JSON" \
-                                --arg url "$test_url" --arg iv "$test_iv" --argjson tol "$tol" \
-                                '{"type":"urltest","tag":$t,"outbounds":$m,"url":$url,"interval":$iv,"tolerance":$tol}')
-                            echo -e "  ✔ 自动优选: ${GREEN}$LAND_FINAL_TAG${PLAIN} (${#member_tags_arr[@]} 节点)"
-                        else
-                            LAND_NEW_JSON=$(jq -n \
-                                --arg t "$LAND_FINAL_TAG" --argjson m "$MEMBER_JSON" \
-                                '{"type":"selector","tag":$t,"outbounds":$m,"default":($m[0])}')
-                            echo -e "  ✔ 轮询组: ${GREEN}$LAND_FINAL_TAG${PLAIN} (${#member_tags_arr[@]} 节点)"
-                        fi ;;
-                    *) echo -e "${RED}无效${PLAIN}"; pause; continue ;;
-                esac
-
-                # 步骤3：跳板
-                echo -e "\n${YELLOW}[步骤3] 配置跳板（从靠近落地的一跳开始）:${PLAIN}"
-                echo -e "  ${CYAN}先加离落地最近的跳板，最后加离入站最近的跳板${PLAIN}\n"
-                local hop_tags=() hop_jsons=()
-                local next_tag="$LAND_FINAL_TAG"
-
+                echo -e "\n${YELLOW}[跳板] 按流量经过顺序反向添加：先加紧挨落地的一跳，最后加紧挨本机的一跳${PLAIN}"
+                local HOPS="[]" hop_src CUR
                 while true; do
-                    local hop_num=$(( ${#hop_tags[@]} + 1 ))
-                    echo -e "  ${YELLOW}── 跳板 #$hop_num (detour → $next_tag) ──${PLAIN}"
-                    echo "  1) 粘贴链接  2) 已有出站  3) 手动输入  0) 完成"
+                    echo "  1) 粘贴链接  2) 已有节点  3) 手动输入  0) 完成"
                     read -r -p "  选择: " hop_src
                     [[ "$hop_src" == "0" ]] && break
-
-                    local CUR_HOP_TAG="" CUR_HOP_JSON=""
-
+                    CUR=""
                     case "$hop_src" in
-                        1)
-                            read -r -p "  链接: " RAW_LINK
+                        1)  read -r -p "  链接: " RAW_LINK
                             parse_proxy_link "$RAW_LINK"
-                            [[ -z "$R_ADDR" ]] && echo -e "${RED}  解析失败${PLAIN}" && continue
-                            local ns; ns=$(echo "$R_NAME" | tr ' ' '_' | tr -dc 'a-zA-Z0-9._-')
-                            CUR_HOP_TAG="hop${hop_num}-${ns:-$(date +%s)}"
-                            local raw_j; raw_j=$(link_to_outbound_json "$CUR_HOP_TAG")
-                            [[ -z "$raw_j" ]] && echo -e "${RED}  不支持的协议${PLAIN}" && continue
-                            CUR_HOP_JSON=$(echo "$raw_j" | jq --arg d "$next_tag" '. + {"detour":$d}')
-                            ;;
-                        2)
-                            local ao_count
-                            ao_count=$(jq '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] | length' "$CONFIG_FILE")
-                            jq -r '[.outbounds[] | select(.type!="direct" and .type!="dns" and .type!="block")] |
-                                keys[] as $i | "  \($i+1)) [\(.[$i].type)] \(.[$i].tag)  detour=\(.[$i].detour // "无")"' "$CONFIG_FILE"
+                            [[ -n "$R_ADDR" ]] && CUR=$(link_to_outbound_json "hop") ;;
+                        2)  _base_tags | cat -n
+                            local h_idx h_tag
                             read -r -p "  序号: " h_idx
-                            if ! validate_index "$h_idx" "$ao_count"; then continue; fi
-                            CUR_HOP_TAG=$(jq -r "[.outbounds[] | select(.type!=\"direct\" and .type!=\"dns\" and .type!=\"block\")] | .[$(($h_idx-1))].tag" "$CONFIG_FILE")
-                            CUR_HOP_JSON=""   # 已有节点，写入阶段直接 patch detour
-                            ;;
-                        3)
-                            # [F11][F17] 用局部变量名避免遮蔽全局 hop_type；手动输入前清除污染
+                            [[ "$h_idx" =~ ^[1-9][0-9]*$ ]] && h_tag=$(_base_tags | sed -n "${h_idx}p") && [[ -n "$h_tag" ]] && \
+                                CUR=$(jq -c --arg t "$h_tag" '.outbounds[] | select(.tag==$t)' "$CONFIG_FILE") ;;
+                        3)  local _proto _sk
                             echo "  1) SS  2) Socks5  3) HTTPS"
                             read -r -p "  协议: " _proto
-                            R_ADDR=""; R_PORT=""; R_USER=""; R_PASS=""; R_METHOD=""; R_TLS_INSECURE="0"
+                            [[ "$_proto" =~ ^[123]$ ]] || continue
+                            R_USER=""; R_PASS=""; R_METHOD=""; R_SNI=""; R_TLS_INSECURE="0"
                             read -r -p "  地址: " R_ADDR; read -r -p "  端口: " R_PORT
-                            CUR_HOP_TAG="hop${hop_num}-$(date +%s)"
-                            case "$_proto" in
-                                1) read -r -p "  加密: " R_METHOD; read -r -p "  密码: " R_PASS; hop_type=1 ;;
-                                2) read -r -p "  用户: " R_USER;   read -r -p "  密码: " R_PASS; hop_type=2 ;;
-                                3) read -r -p "  用户: " R_USER;   read -r -p "  密码: " R_PASS
-                                   read -r -p "  跳过证书验证? [y/N]: " _sk
-                                   [[ "$_sk" =~ ^[yY]$ ]] && R_TLS_INSECURE="1" || R_TLS_INSECURE="0"
-                                   hop_type=3 ;;
-                                *) echo -e "${RED}无效协议${PLAIN}"; continue ;;
-                            esac
-                            local raw_j; raw_j=$(link_to_outbound_json "$CUR_HOP_TAG")
-                            [[ -z "$raw_j" ]] && echo -e "${RED}  JSON 生成失败${PLAIN}" && continue
-                            CUR_HOP_JSON=$(echo "$raw_j" | jq --arg d "$next_tag" '. + {"detour":$d}')
-                            ;;
-                        *) echo -e "${RED}无效输入${PLAIN}"; continue ;;
+                            if [[ "$_proto" == "1" ]]; then
+                                read -r -p "  加密: " R_METHOD; read -r -p "  密码: " R_PASS
+                            else
+                                read -r -p "  用户: " R_USER; read -r -p "  密码: " R_PASS
+                            fi
+                            if [[ "$_proto" == "3" ]]; then
+                                read -r -p "  跳过证书验证? [y/N]: " _sk
+                                [[ "$_sk" =~ ^[yY]$ ]] && R_TLS_INSECURE="1"
+                            fi
+                            hop_type=$_proto; CUR=$(link_to_outbound_json "hop") ;;
                     esac
-
-                    [[ -z "$CUR_HOP_TAG" ]] && continue
-                    hop_tags+=("$CUR_HOP_TAG"); hop_jsons+=("$CUR_HOP_JSON")
-                    next_tag="$CUR_HOP_TAG"
-                    local prev_label; [[ ${#hop_tags[@]} -eq 1 ]] && prev_label="$LAND_FINAL_TAG" || prev_label="${hop_tags[-2]}"
-                    echo -e "  ✔ 跳板 #$hop_num: ${GREEN}$CUR_HOP_TAG${PLAIN} ──▶ detour→${YELLOW}$prev_label${PLAIN}\n"
+                    [[ -z "$CUR" ]] && { echo -e "${RED}  添加失败${PLAIN}"; continue; }
+                    HOPS=$(echo "$HOPS" | jq -c --argjson o "$CUR" '. + [$o]')
+                    echo -e "  ${GREEN}✔ 已添加第 $(echo "$HOPS" | jq length) 个跳板${PLAIN}"
                 done
+                [[ "$HOPS" == "[]" ]] && echo -e "${RED}✘ 至少需要一个跳板${PLAIN}" && pause && continue
 
-                [[ ${#hop_tags[@]} -eq 0 ]] && echo -e "${RED}✘ 至少需要一个跳板${PLAIN}" && pause && continue
-
-                local FIRST_HOP_TAG="${hop_tags[-1]}"
-
-                # 步骤4：写入
-                echo -e "\n${YELLOW}[步骤4] 写入配置...${PLAIN}"
-                echo -ne "  预览: ${BLUE}$LOCAL_TAG${PLAIN}"
-                for (( i=${#hop_tags[@]}-1; i>=0; i-- )); do echo -ne " ──▶ ${GREEN}${hop_tags[$i]}${PLAIN}"; done
-                echo -e " ──▶ ${YELLOW}$LAND_FINAL_TAG${PLAIN} ──▶ 互联网"
-
-                NEW_RULE_JSON=$(jq -n --arg itag "$LOCAL_TAG" --arg otag "$FIRST_HOP_TAG" \
-                    '{"inbound":[$itag],"outbound":$otag}')
-
-                make_tmp; local TMP_CFG="$_TMP_JSON"
-                cp "$CONFIG_FILE" "$TMP_CFG"
-
-                [[ -n "$LAND_NEW_JSON" ]] && \
-                    jq --argjson o "$LAND_NEW_JSON" '.outbounds += [$o]' "$TMP_CFG" > "${TMP_CFG}.t" && mv "${TMP_CFG}.t" "$TMP_CFG"
-
-                for (( i=0; i<${#hop_tags[@]}; i++ )); do
-                    local htag="${hop_tags[$i]}" hjson="${hop_jsons[$i]}"
-                    local hdetour; [[ $i -eq 0 ]] && hdetour="$LAND_FINAL_TAG" || hdetour="${hop_tags[$((i-1))]}"
-                    if [[ -n "$hjson" ]]; then
-                        jq --argjson o "$hjson" '.outbounds += [$o]' \
-                            "$TMP_CFG" > "${TMP_CFG}.t" && mv "${TMP_CFG}.t" "$TMP_CFG"
-                    else
-                        jq --arg tag "$htag" --arg det "$hdetour" \
-                            '(.outbounds[] | select(.tag==$tag)) |= (.+{"detour":$det})' \
-                            "$TMP_CFG" > "${TMP_CFG}.t" && mv "${TMP_CFG}.t" "$TMP_CFG"
-                    fi
-                done
-
-                jq --argjson rule "$NEW_RULE_JSON" --arg itag "$LOCAL_TAG" \
-                    '.route.rules = ([$rule] + [.route.rules[] | select(
-                        if .inbound then
-                            if (.inbound|type)=="array"
-                            then (.inbound|contains([$itag]))|not
-                            else .inbound!=$itag end
-                        else true end
-                    )])' "$TMP_CFG" > "${TMP_CFG}.t" && mv "${TMP_CFG}.t" "$TMP_CFG"
-
-                if $SB_BIN check -c "$TMP_CFG" > /dev/null 2>&1; then
-                    mv "$TMP_CFG" "$CONFIG_FILE"; _TMP_JSON=""
-                    systemctl restart sing-box
-                    echo -e "\n${GREEN}✔ 链式配置成功，共 ${#hop_tags[@]} 跳！${PLAIN}"
-                    [[ "$land_mode" == "B" ]] && echo -e "  落地: ${CYAN}自动优选 (${#member_tags_arr[@]} 节点)${PLAIN}"
-                    [[ "$land_mode" == "C" ]] && echo -e "  落地: ${CYAN}轮询组 (${#member_tags_arr[@]} 节点)${PLAIN}"
-                else
-                    echo -e "${RED}✖ 配置校验失败，已回滚${PLAIN}"
-                    $SB_BIN check -c "$TMP_CFG" 2>&1 | head -20
-                    rm -f "$TMP_CFG" "${TMP_CFG}.t"; _TMP_JSON=""
-                fi
+                # 所有环节都复制成独立出站，避免改动原节点
+                # A 的 detour=B 表示 A 经由 B 连接，因此 落地.detour=跳板1，跳板1.detour=跳板2 ...
+                make_tmp
+                jq --argjson hops "$HOPS" --argjson land "$LAND_TAGS" --arg mode "$land_mode" \
+                   --arg in "$LOCAL_TAG" --arg p "chain-$(date +%s)" '
+                    . as $c
+                    | ($hops | length) as $n
+                    | [range($n) as $i | $hops[$i] | del(.detour) | .tag = "\($p)-hop\($i+1)"
+                       | if $i < $n-1 then .detour = "\($p)-hop\($i+2)" else . end] as $h
+                    | [range($land|length) as $i | $c.outbounds[] | select(.tag == $land[$i])
+                       | .tag = "\($p)-land\($i+1)" | .detour = "\($p)-hop1"] as $l
+                    | (if $mode == "A" then [] else
+                        [{type: (if $mode == "B" then "urltest" else "selector" end), tag: "\($p)-group", outbounds: [$l[].tag]}] end) as $g
+                    | (if $mode == "A" then $l[0].tag else $g[0].tag end) as $exit
+                    | .outbounds += ($h + $l + $g)
+                    # 替换该入站的旧链路；链路是兜底规则，放在分流规则之后
+                    | .route.rules = [{"action":"sniff"}]
+                        + [.route.rules[]? | select(. != {"action":"sniff"})
+                           | select((.inbound == [$in] and (.outbound // "" | test("^(chain-|hop[0-9]+-)"))) | not)]
+                        + [{inbound: [$in], outbound: $exit}]' \
+                   "$CONFIG_FILE" | _gc_outbounds > "$_TMP_JSON"
+                save_and_restart && echo -e "${GREEN}✔ 链式配置成功，出口为落地节点${PLAIN}"
                 pause ;;
 
-            5) # 链路可视化
+            5) # 链路显示 (按实际流量顺序)
                 clear; echo -e "${YELLOW}━━━ 当前链式链路 ━━━${PLAIN}\n"
-                local rules_count; rules_count=$(jq '[.route.rules[] | select(.inbound!=null)] | length' "$CONFIG_FILE")
-                if [[ "$rules_count" -eq 0 ]]; then echo -e "  暂无链式规则"; pause; continue; fi
-                jq -r '.route.rules[] | select(.inbound!=null) |
-                    "\(.inbound | if type=="array" then join(",") else . end)|\(.outbound)"' \
-                    "$CONFIG_FILE" | while IFS='|' read -r inbound first_out; do
-                    echo -e "  ${BLUE}入站: $inbound${PLAIN}"
-                    echo -ne "  路径: ${GREEN}$first_out${PLAIN}"
-                    local cur="$first_out" visited="$first_out" depth=0
-                    while true; do
-                        (( depth++ )); [[ $depth -gt 20 ]] && echo -ne " ${RED}[可能循环!]${PLAIN}" && break
-                        local nxt; nxt=$(jq -r --arg t "$cur" \
-                            '.outbounds[] | select(.tag==$t) | .detour // ""' "$CONFIG_FILE" 2>/dev/null | head -1)
-                        [[ -z "$nxt" ]] && break
-                        echo "$visited" | grep -qF "$nxt" && echo -ne " ──▶ ${RED}[$nxt ← 循环!]${PLAIN}" && break
-                        visited="$visited $nxt"
-                        local nt; nt=$(jq -r --arg t "$nxt" '.outbounds[] | select(.tag==$t) | .type' "$CONFIG_FILE" 2>/dev/null | head -1)
-                        case "$nt" in
-                            urltest)  echo -ne " ──▶ ${CYAN}$nxt[优选组]${PLAIN}" ;;
-                            selector) echo -ne " ──▶ ${PURPLE}$nxt[轮询组]${PLAIN}" ;;
-                            "")       echo -ne " ──▶ ${YELLOW}互联网${PLAIN}" ;;
-                            *)        echo -ne " ──▶ ${GREEN}$nxt${PLAIN}" ;;
-                        esac
-                        cur="$nxt"
-                    done
-                    local members; members=$(jq -r --arg t "$cur" \
-                        '.outbounds[] | select(.tag==$t) | .outbounds // [] | join(", ")' "$CONFIG_FILE" 2>/dev/null | head -1)
-                    [[ -n "$members" ]] && echo -ne "\n  成员: ${YELLOW}$members${PLAIN}"
-                    echo -e "\n"
-                done
+                jq -r '. as $c
+                    | def get($t): first($c.outbounds[] | select(.tag == $t));
+                      def path($t; $d): get($t) as $o
+                        | if $d > 20 then "[循环]"
+                          else (($o.detour // ($o.outbounds // [] | .[0] as $m | if $m then get($m).detour else null end)) as $up
+                                | (if $up then path($up; $d+1) + " → " else "" end) + $t) end;
+                      .route.rules[]? | select(.inbound and .outbound and .outbound != "direct")
+                      | "入站: \(.inbound | tostring)\n  本机 → \(path(.outbound; 0)) → 互联网\n"' "$CONFIG_FILE"
                 pause ;;
 
-            6) # 重置直连 — [F09]
-                echo -e "\n${YELLOW}选择要恢复直连的入站:${PLAIN}"
-                local in_tags; in_tags=$(jq -r '.route.rules[] | select(.inbound!=null) | .inbound |
-                    if type=="array" then .[0] else . end' "$CONFIG_FILE")
-                echo "$in_tags" | cat -n
+            6) # 移除链路
+                local chain_ins
+                chain_ins=$(jq -r '[.route.rules[]? | select(.inbound and (.outbound // "" | test("^(chain-|hop[0-9]+-)"))) | .inbound | if type=="array" then .[] else . end] | unique[]' "$CONFIG_FILE")
+                [[ -z "$chain_ins" ]] && echo "暂无链式链路" && pause && continue
+                echo "$chain_ins" | cat -n
                 read -r -p "序号: " del_idx
-                local DEL_IN_TAG; DEL_IN_TAG=$(echo "$in_tags" | sed -n "${del_idx}p")
-                if [[ -n "$DEL_IN_TAG" ]]; then
-                    local T_RST; T_RST=$(make_safe_tmp)
-                    jq --arg itag "$DEL_IN_TAG" '
-                        .route.rules |= map(
-                            if (if .inbound|type=="array"
-                                then .inbound|contains([$itag])
-                                else .inbound==$itag end)
-                            then .outbound="direct" else . end)
-                    ' "$CONFIG_FILE" > "$T_RST"
-                    if $SB_BIN check -c "$T_RST" > /dev/null 2>&1; then
-                        mv "$T_RST" "$CONFIG_FILE"
-                        systemctl restart sing-box
-                        echo -e "${GREEN}✔ [$DEL_IN_TAG] 已恢复直连${PLAIN}"
-                    else
-                        echo -e "${RED}✖ 语法校验失败${PLAIN}"; rm -f "$T_RST"
-                    fi
-                fi
+                [[ "$del_idx" =~ ^[1-9][0-9]*$ ]] || continue
+                local DEL_IN_TAG; DEL_IN_TAG=$(echo "$chain_ins" | sed -n "${del_idx}p")
+                [[ -z "$DEL_IN_TAG" ]] && continue
+                make_tmp
+                jq --arg in "$DEL_IN_TAG" '.route.rules |= map(select(
+                        (.inbound and (.outbound // "" | test("^(chain-|hop[0-9]+-)"))
+                         and ([.inbound] | flatten | index([$in]))) | not))' \
+                   "$CONFIG_FILE" | _gc_outbounds > "$_TMP_JSON"
+                save_and_restart && echo -e "${GREEN}✔ [$DEL_IN_TAG] 链路已移除${PLAIN}"
                 pause ;;
 
             0) return 0 ;;
@@ -2699,6 +2639,7 @@ while true; do
     echo -e " ${GREEN}12.${PLAIN} 一键订阅"
     echo -e " ${GREEN}13.${PLAIN} 一键部署WARP出站"
     echo -e " ${GREEN}14.${PLAIN} 出站管理"
+    echo -e " ${GREEN}15.${PLAIN} 导出 sing-box 客户端配置"
     echo -e "-----------------------------------------------"
     echo -e " ${GREEN}88${PLAIN} 启动  ${GREEN}99${PLAIN} 停止  ${GREEN}66${PLAIN} 重启  ${RED}77${PLAIN} 卸载  ${RED}0${PLAIN} 退出"
     echo -e "==============================================="
@@ -2719,6 +2660,7 @@ while true; do
         12) manage_subscription ;;
         13) setup_warp_outbound ;;
         14) manage_outbounds ;;
+        15) export_client_menu ;;
         88) echo -e "${YELLOW}启动...${PLAIN}"; systemctl start sing-box; sleep 1 ;;
         99) echo -e "${YELLOW}停止...${PLAIN}"; systemctl stop  sing-box; sleep 1 ;;
         66) echo -e "${YELLOW}重启...${PLAIN}"; systemctl restart sing-box; sleep 1 ;;
