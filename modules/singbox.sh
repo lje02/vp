@@ -289,7 +289,7 @@ refresh_sub() {
                 fi
                 
                 # 如果通过校验，才输出内容用于生成订阅
-                cat "$f" | tr -d '\r\n'
+                tr -d '\r' < "$f"
                 echo ""
             done | awk NF | base64 -w 0 > "/var/www/singbox-sub/$sub_file"
             
@@ -1209,6 +1209,50 @@ _node_sni() {
     echo "$v"
 }
 
+# 本机网卡上的公网 IPv6（排除 WARP 等隧道出口）
+_local_ip6() {
+    local ip6; ip6=$(get_ip 6); ip6=${ip6#[}; ip6=${ip6%]}
+    [[ -n "$ip6" ]] && ip -6 -o addr show scope global 2>/dev/null | grep -viE '^[0-9]+: (warp|wg|tun|wgcf|CloudflareWARP)' | grep -qiF " $ip6/" && echo "$ip6"
+}
+
+# 在单地址配置基础上生成 IPv4 + IPv6 自动优选配置
+_export_dual_json() {
+    local tag=$1 src="$CLIENT_DIR/$1.json" dst="$CLIENT_DIR/$1-dual.json" addr ip4="" ip6=""
+    rm -f "$dst"
+    addr=$(jq -r '.outbounds[0].server' "$src")
+    if [[ "$addr" == *:* ]]; then ip6=$addr; ip4=$(get_ip 4)
+    elif [[ "$addr" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then ip4=$addr; ip6=$(_local_ip6)
+    else return 0; fi   # 域名节点由客户端自行解析
+    [[ -n "$ip4" && -n "$ip6" ]] || return 0
+    ( umask 077; jq --arg a "$ip4" --arg b "$ip6" '
+        .outbounds[0] as $p
+        | .outbounds = [{type:"urltest",tag:"proxy",outbounds:["proxy-v4","proxy-v6"],
+                         url:"https://www.gstatic.com/generate_204",interval:"1m"},
+                        ($p | .tag="proxy-v4" | .server=$a),
+                        ($p | .tag="proxy-v6" | .server=$b)] + .outbounds[1:]' "$src" > "$dst" ) || return 1
+    echo -e "${GREEN}✔ 双地址配置 (IPv4/IPv6 自动优选): $dst${PLAIN}"
+}
+
+# 链接文件第 1 行为主链接，第 2 行为另一地址族的链接
+_add_alt_link() {
+    local tag=$1 f="$LINK_DIR/$1.link" main alt="" ip
+    main=$(head -n1 "$f")
+    parse_proxy_link "$main"
+    if [[ "$R_ADDR" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        ip=$(_local_ip6)
+        [[ -n "$ip" ]] && alt="${main/"@$R_ADDR:"/"@[$ip]:"}" && alt="${alt%%#*}#${tag}-v6"
+    elif [[ "$R_ADDR" == *:* ]]; then
+        ip=$(get_ip 4)
+        [[ -n "$ip" ]] && alt="${main/"@[$R_ADDR]:"/"@$ip:"}" && alt="${alt%%#*}#${tag}-v4"
+    fi
+    echo "$main" > "$f"
+    if [[ -n "$alt" ]]; then
+        echo "$alt" >> "$f"
+        echo -e "另一地址的分享链接:\n${BLUE}$alt${PLAIN}"
+    fi
+    refresh_sub
+}
+
 export_client_json() {
     local tag=$1 out file
     [[ -f "$LINK_DIR/${tag}.link" ]] || { echo -e "${YELLOW}未找到 $tag 的分享链接，无法导出客户端配置${PLAIN}"; return 1; }
@@ -1225,6 +1269,8 @@ export_client_json() {
              final:"proxy",auto_detect_interface:true,default_domain_resolver:"local"}
     }' > "$file" ) || return 1
     echo -e "${GREEN}✔ 客户端配置已导出: $file${PLAIN}"
+    _export_dual_json "$tag"
+    _add_alt_link "$tag"
 }
 
 export_client_menu() {
@@ -1399,7 +1445,7 @@ edit_node() {
                 del(.inbounds[] | select(.tag == $tag))
             ' "$CONFIG_FILE" > "$_TMP_JSON"
             if save_and_restart; then
-                rm -f "$LINK_DIR/${TAG}.link" "$CLIENT_DIR/${TAG}.json"
+                rm -f "$LINK_DIR/${TAG}.link" "$CLIENT_DIR/${TAG}.json" "$CLIENT_DIR/${TAG}-dual.json"
                 _hop_remove "$TAG"
                 refresh_sub
                 echo -e "${GREEN}✔ 节点及关联路由已删除${PLAIN}"
@@ -1430,7 +1476,7 @@ edit_node() {
                         # [F07] 从旧 .link 文件读取 pbk，避免丢失
                         local OLD_PBK=""
                         [[ -f "$LINK_DIR/${TAG}.link" ]] && \
-                            OLD_PBK=$(grep -oP '(?<=pbk=)[^&]+' "$LINK_DIR/${TAG}.link" 2>/dev/null || true)
+                            OLD_PBK=$(grep -oP '(?<=pbk=)[^&#]+' "$LINK_DIR/${TAG}.link" 2>/dev/null | head -n1)
                         if [[ -n "$OLD_PBK" ]]; then
                             NEW_LINK="vless://$UUID@$IP:$PORT?security=reality&sni=$SNI&fp=chrome&pbk=$OLD_PBK&sid=$SID&type=tcp&flow=$FLOW#$TAG"
                         else
@@ -1504,6 +1550,13 @@ edit_node() {
 #               R_UUID R_SNI R_FLOW R_PBK R_SID R_ALPN
 #               R_TLS_INSECURE R_TRANSPORT R_WS_PATH R_NAME
 # ==============================================================
+# host:port 或 [ipv6]:port -> R_ADDR / R_PORT
+_split_hostport() {
+    local hp=${1%/}
+    if [[ "$hp" == \[*\]:* ]]; then R_ADDR=${hp#\[}; R_ADDR=${R_ADDR%%\]*}; R_PORT=${hp##*]:}
+    else R_ADDR=${hp%%:*}; R_PORT=${hp##*:}; fi
+}
+
 parse_proxy_link() {
     local link=$1
     local content qs host_port user_info
@@ -1532,8 +1585,7 @@ parse_proxy_link() {
                 host_port="${BASH_REMATCH[3]}:${BASH_REMATCH[4]}"
             fi
         fi
-        R_ADDR=$(echo "$host_port" | cut -d':' -f1)
-        R_PORT=$(echo "$host_port" | cut -d':' -f2)
+        _split_hostport "$host_port"
 
     elif [[ "$link" =~ ^socks5?:// ]]; then
         hop_type=2
@@ -1546,8 +1598,7 @@ parse_proxy_link() {
         else
             host_port=$(echo "$content" | cut -d'/' -f1 | cut -d'?' -f1)
         fi
-        R_ADDR=$(echo "$host_port" | cut -d':' -f1)
-        R_PORT=$(echo "$host_port" | cut -d':' -f2)
+        _split_hostport "$host_port"
 
     elif [[ "$link" =~ ^https:// ]]; then
         hop_type=3
@@ -1560,8 +1611,7 @@ parse_proxy_link() {
         else
             host_port=$(echo "$content" | cut -d'/' -f1 | cut -d'?' -f1)
         fi
-        R_ADDR=$(echo "$host_port" | cut -d':' -f1)
-        R_PORT=$(echo "$host_port" | cut -d':' -f2)
+        _split_hostport "$host_port"
         qs=$(echo "$content" | grep -o '?.*' | cut -c2-)
         R_SNI=$(_qs_get "$qs" "sni")
         local ins; ins=$(_qs_get "$qs" "allowInsecure")
