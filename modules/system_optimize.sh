@@ -483,12 +483,57 @@ auto_update_enabled() {
     fi
 }
 
-# $1: on | off
+valid_time() { [[ "$1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; }
+
+# dnf 系统用自带定时器处理重启；$1 为 HH:MM，空表示关闭
+set_dnf_reboot_timer() {
+    local dir="${SYSTEMD_DIR:-/etc/systemd/system}" t="$1"
+    if [ -z "$t" ]; then
+        if [ -f "$dir/vn-auto-reboot.timer" ]; then
+            systemctl disable --now vn-auto-reboot.timer || return 1
+            rm -f "$dir/vn-auto-reboot.timer" "$dir/vn-auto-reboot.service"
+            systemctl daemon-reload
+        fi
+        return 0
+    fi
+    command -v needs-restarting &>/dev/null || dnf install -y dnf-utils || return 1
+    cat > "$dir/vn-auto-reboot.service" <<'EOF' || return 1
+[Unit]
+Description=Reboot if updates require it
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'needs-restarting -r >/dev/null 2>&1; [ $$? -ne 1 ] || systemctl reboot'
+EOF
+    cat > "$dir/vn-auto-reboot.timer" <<EOF || return 1
+[Unit]
+Description=Daily reboot check
+
+[Timer]
+OnCalendar=*-*-* $t:00
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload && systemctl enable vn-auto-reboot.timer && systemctl restart vn-auto-reboot.timer
+}
+
+auto_reboot_time() {
+    if command -v apt-get &>/dev/null; then
+        apt-config dump Unattended-Upgrade::Automatic-Reboot 2>/dev/null | grep -q '"true"' || return 0
+        apt-config dump Unattended-Upgrade::Automatic-Reboot-Time 2>/dev/null | cut -d'"' -f2
+    else
+        sed -n 's/^OnCalendar=\*-\*-\* \(..:..\):00$/\1/p' "${SYSTEMD_DIR:-/etc/systemd/system}/vn-auto-reboot.timer" 2>/dev/null
+    fi
+}
+
+# $1: on | off   $2: 重启时间 HH:MM（可空）
 set_auto_update() {
-    local action="$1" conf
+    local action="$1" reboot_at="${2:-}" conf
     if command -v apt-get &>/dev/null; then
         conf="${APT_AUTO_CONF:-/etc/apt/apt.conf.d/52vn-auto-upgrades}"
-        local flag=0
+        local flag=0 reboot=false
+        [ "$action" = on ] && [ -n "$reboot_at" ] && reboot=true
         if [ "$action" = on ]; then
             flag=1
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades || return 1
@@ -496,14 +541,15 @@ set_auto_update() {
         cat > "$conf" <<EOF || return 1
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "$flag";
-Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Automatic-Reboot "$reboot";
+Unattended-Upgrade::Automatic-Reboot-Time "${reboot_at:-04:00}";
 EOF
         if [ "$action" = on ]; then
             systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || return 1
         fi
     elif command -v dnf &>/dev/null; then
         if [ "$action" = off ]; then
-            systemctl disable --now dnf-automatic.timer
+            set_dnf_reboot_timer "" && systemctl disable --now dnf-automatic.timer
             return
         fi
         conf="${DNF_AUTO_CONF:-/etc/dnf/automatic.conf}"
@@ -516,6 +562,7 @@ EOF
         sed -i -E -e 's/^[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' \
                   -e 's/^[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "$conf"
         systemctl enable --now dnf-automatic.timer || return 1
+        set_dnf_reboot_timer "$reboot_at" || return 1
     else
         printf "${RED}当前系统不支持（仅支持 apt 和 dnf）。${NC}\n"
         return 1
@@ -525,9 +572,12 @@ EOF
 auto_update_menu() {
     cls
     printf "${BLUE}===== 自动安全更新 =====${NC}\n"
-    local action="${1:-}" rc=0
+    local action="${1:-}" reboot_at="${2:-}" rc=0
     if auto_update_enabled; then
         printf "当前状态: ${GREEN}已开启${NC}\n"
+        local cur
+        cur=$(auto_reboot_time)
+        printf "自动重启: %s\n" "${cur:-关闭}"
     else
         printf "当前状态: ${YELLOW}未开启${NC}\n"
     fi
@@ -535,12 +585,20 @@ auto_update_menu() {
         local c
         read -rp "1. 开启  2. 关闭  0. 返回: " c
         case $c in 1) action=on ;; 2) action=off ;; *) return 0 ;; esac
+        if [ "$action" = on ]; then
+            read -rp "需要时自动重启？输入时间 HH:MM（服务器时区），留空则不重启: " reboot_at
+        fi
+    fi
+    if [ -n "$reboot_at" ] && ! valid_time "$reboot_at"; then
+        printf "${RED}时间格式应为 HH:MM，例如 04:30。${NC}\n"
+        pause "按回车键继续..."
+        return 2
     fi
     case "$action" in
         status) auto_update_enabled || rc=3 ;;
         on)
-            if set_auto_update on && auto_update_enabled; then
-                printf "${GREEN}✔ 已开启自动安全更新（不会自动重启）。${NC}\n"
+            if set_auto_update on "$reboot_at" && auto_update_enabled; then
+                printf "${GREEN}✔ 已开启自动安全更新（自动重启: %s）。${NC}\n" "${reboot_at:-关闭}"
             else
                 rc=1
                 printf "${RED}✘ 开启失败，请查看上面的输出。${NC}\n"
@@ -643,7 +701,8 @@ usage() {
   updates --check   只检查安全更新（退出码 0 无，100 有，1 出错）
   updates [-y]      检查并安装安全更新
   updates --all     列出全部可升级包并标注第三方源（退出码同 --check）
-  auto on|off       开启/关闭自动安全更新
+  auto on [HH:MM]   开启自动安全更新；带时间则需要时在该时间重启
+  auto off          关闭自动安全更新和自动重启
   auto status       查看状态（退出码 0 已开启，3 未开启）
   time              时间同步检查（未同步时退出码 1）
   help              显示帮助
@@ -652,7 +711,7 @@ EOF
 
 run_cli() {
     CLI_MODE=1
-    local cmd="$1" check=0 size="" arg
+    local cmd="$1" check=0 size="" at="" arg
     shift
     for arg in "$@"; do
         case "$cmd:$arg" in
@@ -662,6 +721,7 @@ run_cli() {
             auto:on|auto:off|auto:status) [ -z "$size" ] || { usage; return 2; }; size="$arg" ;;
             swap:*[!0-9]*) usage; return 2 ;;
             swap:*) [ -z "$size" ] || { usage; return 2; }; size="$arg" ;;
+            auto:[0-9]*) [ "$size" = on ] && [ -z "$at" ] || { usage; return 2; }; at="$arg" ;;
             *) usage; return 2 ;;
         esac
     done
@@ -671,7 +731,7 @@ run_cli() {
         swap) [ -n "$size" ] || { usage; return 2; }; config_swap "$size" ;;
         updates)
             if [ "$check" = all ]; then list_all_updates; else check_security_updates "$check"; fi ;;
-        auto) [ -n "$size" ] || { usage; return 2; }; auto_update_menu "$size" ;;
+        auto) [ -n "$size" ] || { usage; return 2; }; auto_update_menu "$size" "$at" ;;
         time) check_time_sync ;;
         help|-h|--help) usage ;;
         *) usage; return 2 ;;
