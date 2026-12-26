@@ -11,19 +11,93 @@ detect_os
 check_dependencies
 check_root
 
+CLI_MODE=0
+ASSUME_YES=0
+
+pause() { [ "$CLI_MODE" = 1 ] || read -rp "$1" dummy; }
+cls() { [ "$CLI_MODE" = 1 ] || clear; }
+# CLI 下：带 -y 直接同意；无终端且没带 -y 则视为拒绝
+ask() {
+    [ "$ASSUME_YES" = 1 ] && return 0
+    [ "$CLI_MODE" = 1 ] && [ ! -t 0 ] && return 1
+    confirm_action "$@"
+}
+
+# 返回值：0 需要重启，1 不需要，2 无法判断
+reboot_needed() {
+    [ -f /var/run/reboot-required ] && return 0
+    if command -v apt-get &>/dev/null; then
+        # 只比较同一类型的内核（如 cloud-amd64 与 amd64 不混比）
+        local running flavor latest
+        running=$(uname -r)
+        flavor=$(echo "$running" | sed -E 's/^[0-9.]+(\+[^-]+)?(-[0-9]+)?-//')
+        latest=$(for f in "${BOOT_DIR:-/boot}"/vmlinuz-*; do
+                     [ -e "$f" ] || continue
+                     v=${f##*/vmlinuz-}
+                     [ "$(echo "$v" | sed -E 's/^[0-9.]+(\+[^-]+)?(-[0-9]+)?-//')" = "$flavor" ] && echo "$v"
+                 done | sort -V | tail -1)
+        [ -z "$latest" ] && return 2
+        [ "$(printf '%s\n' "$running" "$latest" | sort -V | tail -1)" != "$running" ] && return 0
+        return 1
+    fi
+    command -v needs-restarting &>/dev/null || return 2
+    needs-restarting -r &>/dev/null
+    case $? in 0) return 1 ;; 1) return 0 ;; *) return 2 ;; esac
+}
+
+show_reboot_status() {
+    reboot_needed
+    case $? in
+        0) printf "${RED}需要重启：有更新尚未生效。${NC}\n" ;;
+        1) printf "${GREEN}无需重启。${NC}\n" ;;
+        *) printf "${YELLOW}无法判断是否需要重启（容器环境，或缺少 needs-restarting）。${NC}\n" ;;
+    esac
+}
+
+check_time_sync() {
+    cls
+    printf "${BLUE}===== 时间同步检查 =====${NC}\n"
+    if ! command -v timedatectl &>/dev/null; then
+        printf "${RED}没有 timedatectl，无法检查。${NC}\n"
+        pause "按回车键返回..."
+        return 1
+    fi
+    local synced rc=0
+    synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+    printf "当前时间 : %s\n" "$(date '+%F %T %Z')"
+    printf "时区     : %s\n" "$(timedatectl show -p Timezone --value 2>/dev/null)"
+    if [ "$synced" = "yes" ]; then
+        printf "${GREEN}✔ 时间已同步。${NC}\n"
+    else
+        rc=1
+        printf "${RED}✘ 时间未同步。${NC}\n"
+        if [ "$CLI_MODE" = 0 ] && ask "是否开启 NTP 同步？"; then
+            if timedatectl set-ntp true; then
+                printf "已开启，同步可能需要几十秒，请稍后再查。\n"
+            else
+                printf "${RED}开启失败。请检查是否安装了 systemd-timesyncd 或 chrony；容器内时间由宿主机控制。${NC}\n"
+            fi
+        fi
+    fi
+    pause "按回车键继续..."
+    return $rc
+}
+
 show_system_info() {
-    clear
+    cls
     printf "${BLUE}========== 系统信息 ==========${NC}\n"
     printf "主机名       : %s\n" "$(hostname)"
     printf "操作系统     : %s\n" "$(cat /etc/os-release | grep PRETTY_NAME | cut -d= -f2 | tr -d '"')"
     printf "内核版本     : %s\n" "$(uname -r)"
     printf "运行时间     : %s  启动于 %s\n" "$(LC_ALL=C uptime -p)" "$(LC_ALL=C uptime -s)"
     printf "当前用户数   : %s\n" "$(who | wc -l)"
+    printf "时间同步     : %s\n" "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo '未知')"
+    printf "重启状态     : "; show_reboot_status
     echo ""
 
     # CPU
     printf "${YELLOW}--- CPU ---${NC}\n"
-    printf "型号         : %s\n" "$(LC_ALL=C lscpu | grep 'Model name' | cut -d: -f2 | xargs)"
+    printf "型号         : %s\n" "$(LC_ALL=C lscpu | grep '^Model name' | cut -d: -f2 | xargs)"
     local sockets cores_per_socket total_cores
     sockets=$(LC_ALL=C lscpu | grep '^Socket(s):' | awk '{print $2}')
     cores_per_socket=$(LC_ALL=C lscpu | grep -E '^Core\(s\) per socket' | awk '{print $4}')
@@ -34,15 +108,14 @@ show_system_info() {
         total_cores=$(nproc)
     fi
     printf "核心/线程    : %s 核 / %s 线程\n" "$total_cores" "$(nproc)"
-    # 1 秒采样计算 CPU 使用率
-    read cpu_user1 cpu_nice1 cpu_sys1 cpu_idle1 < <(grep 'cpu ' /proc/stat | awk '{print $2,$3,$4,$5}')
+    # 1 秒采样计算 CPU 使用率（含 iowait/irq/softirq/steal；iowait 计为空闲）
+    local u1 n1 s1 i1 w1 q1 sq1 st1 u2 n2 s2 i2 w2 q2 sq2 st2 cpu_diff cpu_idle_diff cpu_usage=0
+    read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
     sleep 1
-    read cpu_user2 cpu_nice2 cpu_sys2 cpu_idle2 < <(grep 'cpu ' /proc/stat | awk '{print $2,$3,$4,$5}')
-    cpu_total1=$((cpu_user1 + cpu_nice1 + cpu_sys1 + cpu_idle1))
-    cpu_total2=$((cpu_user2 + cpu_nice2 + cpu_sys2 + cpu_idle2))
-    cpu_diff=$((cpu_total2 - cpu_total1))
-    cpu_idle_diff=$((cpu_idle2 - cpu_idle1))
-    [ $cpu_diff -eq 0 ] && cpu_usage=0 || cpu_usage=$(( (cpu_diff - cpu_idle_diff) * 100 / cpu_diff ))
+    read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+    cpu_diff=$(( u2+n2+s2+i2+w2+q2+sq2+st2 - (u1+n1+s1+i1+w1+q1+sq1+st1) ))
+    cpu_idle_diff=$(( i2+w2 - (i1+w1) ))
+    [ "$cpu_diff" -gt 0 ] && cpu_usage=$(( (cpu_diff - cpu_idle_diff) * 100 / cpu_diff ))
     printf "CPU 使用率   : %s%%\n" "$cpu_usage"
     # 负载
     printf "平均负载     : %s\n" "$(LC_ALL=C uptime | awk -F'load average:' '{print $2}' | sed 's/,//g')"
@@ -116,11 +189,11 @@ show_system_info() {
     fi
 
     echo ""
-    read -rp "按回车键继续..." dummy
+    pause "按回车键继续..."
 }
 
 install_bbr() {
-    clear
+    cls
     printf "${BLUE}===== BBR 加速状态与设置 =====${NC}\n"
     local kernel_full kernel_ver
     kernel_full=$(uname -r)
@@ -134,27 +207,24 @@ install_bbr() {
 
     if [ "$current_cc" = "bbr" ]; then
         printf "${GREEN}BBR 已启用！${NC}\n"
-        read -rp "按回车键返回..." dummy
+        pause "按回车键返回..."
         return
     fi
 
     if [ "$(printf '%s\n' "$kernel_ver" "4.9" | sort -V | head -1)" != "4.9" ]; then
         printf "${RED}内核版本过低（当前 %s，需要 >= 4.9），不支持 BBR。${NC}\n" "$kernel_ver"
-        read -rp "按回车键返回..." dummy
-        return
+        pause "按回车键返回..."
+        return 1
     fi
 
-    if ! confirm_action "BBR 未启用，是否立即开启？" "Y"; then
+    if [ "$CLI_MODE" = 0 ] && ! confirm_action "BBR 未启用，是否立即开启？" "Y"; then
         return
     fi
 
     local bbr_conf="/etc/sysctl.d/99-bbr.conf"
 
-    # 清理旧位置（/etc/sysctl.conf）中的残留配置，避免重复/冲突
-    if [ -f /etc/sysctl.conf ]; then
-        sed -i -e '/^[[:space:]]*net\.core\.default_qdisc/d' \
-               -e '/^[[:space:]]*net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
-    fi
+    local old_qdisc
+    old_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
 
     # 写入 drop-in 文件：Debian 13 及其他发行版开机均会读取 /etc/sysctl.d/*.conf
     mkdir -p /etc/sysctl.d
@@ -174,76 +244,114 @@ EOF
     local new_cc
     new_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
     if [ "$new_cc" = "bbr" ]; then
+        # 确认生效后再清理 /etc/sysctl.conf 中的旧配置，避免重复/冲突
+        if [ -f /etc/sysctl.conf ]; then
+            sed -i -e '/^[[:space:]]*net\.core\.default_qdisc/d' \
+                   -e '/^[[:space:]]*net\.ipv4\.tcp_congestion_control/d' /etc/sysctl.conf
+        fi
         printf "${GREEN}BBR 加速已激活！${NC}\n"
         printf "新拥塞控制算法: %s\n" "$new_cc"
         printf "新队列算法: %s\n" "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
         printf "配置已持久化到: %s\n" "$bbr_conf"
     else
         rm -f "$bbr_conf" /etc/modules-load.d/bbr.conf
+        # 恢复运行中的参数
+        [ -n "$old_qdisc" ] && sysctl -w net.core.default_qdisc="$old_qdisc" &>/dev/null
+        [ -n "$current_cc" ] && sysctl -w net.ipv4.tcp_congestion_control="$current_cc" &>/dev/null
         printf "${RED}BBR 启用失败（当前算法: %s），已回滚配置。请检查内核是否包含 tcp_bbr 模块（LXC/OpenVZ 容器通常不支持）。${NC}\n" "${new_cc:-未知}"
     fi
-    read -rp "按回车键继续..." dummy
+    pause "按回车键继续..."
+    [ "$new_cc" = "bbr" ]
 }
 
 config_swap() {
-    clear
+    cls
     printf "${BLUE}当前 Swap 状态：${NC}\n"
     swapon --show
     echo ""
-    local swap_size
-    read -rp "输入要创建的 Swap 大小 (MB) [例如 1024]，输入 0 取消: " swap_size
+    local swap_size="${1:-}" ok=0
+    [ -n "$swap_size" ] || read -rp "输入要创建的 Swap 大小 (MB) [例如 1024]，输入 0 取消: " swap_size
     [ -z "$swap_size" ] && return
     if ! [[ $swap_size =~ ^[0-9]+$ ]]; then
         printf "${RED}输入的不是有效数字${NC}\n"
-        read -rp "按回车键继续..." dummy
-        return
+        pause "按回车键继续..."
+        return 1
     fi
     swap_size=$((10#$swap_size))
     [ "$swap_size" -eq 0 ] && return
 
-    # 检查磁盘剩余空间（已有的 /swapfile 在替换时会释放，计入可用空间）
-    local avail_mb existing_mb=0
+    # 检查磁盘空间，根分区至少预留 512MB
+    local avail_mb old_mb=0 reserve_mb=512 remove_first=0
+    rm -f /swapfile.new
     avail_mb=$(df -Pm / | awk 'NR==2{print $4}')
-    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile"; then
-        existing_mb=$(( $(stat -c %s /swapfile 2>/dev/null || echo 0) / 1024 / 1024 ))
+    [ -f /swapfile ] && old_mb=$(( $(stat -c %s /swapfile) / 1024 / 1024 ))
+    if [ $(( swap_size + reserve_mb )) -gt $(( avail_mb + old_mb )) ]; then
+        printf "${RED}✘ 磁盘空间不足：需要 %sMB（另预留 %sMB），可用约 %sMB。${NC}\n" \
+            "$swap_size" "$reserve_mb" "$(( avail_mb + old_mb ))"
+        pause "按回车键继续..."
+        return 1
     fi
-    if [ "$swap_size" -gt $(( avail_mb + existing_mb )) ]; then
-        printf "${RED}✘ 磁盘空间不足：需要 %sMB，可用约 %sMB。${NC}\n" "$swap_size" "$(( avail_mb + existing_mb ))"
-        read -rp "按回车键继续..." dummy
-        return
+    if [ $(( swap_size + reserve_mb )) -gt "$avail_mb" ]; then
+        printf "${YELLOW}空间不足以同时保留新旧 swap，需要先删除现有 /swapfile。若之后创建失败，旧 swap 无法恢复。${NC}\n"
+        ask "是否继续？" || return 1
+        remove_first=1
     fi
 
-    # 如果已有 /swapfile，先关闭；关闭失败（例如内存不足以容纳换出的数据）则中止，不删除原文件
-    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile"; then
-        if ! swapoff /swapfile; then
-            printf "${RED}✘ 关闭现有 swap 失败（可能内存不足），已中止，原 swap 保持不变。${NC}\n"
-            read -rp "按回车键继续..." dummy
-            return
+    local was_active=0
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile" && was_active=1
+
+    if [ "$remove_first" -eq 1 ]; then
+        if [ "$was_active" -eq 1 ] && ! swapoff /swapfile; then
+            printf "${RED}✘ 关闭现有 swap 失败（可能内存不足），已中止。${NC}\n"
+            pause "按回车键继续..."
+            return 1
         fi
+        was_active=0
+        rm -f /swapfile
     fi
-    rm -f /swapfile
 
     printf "${YELLOW}正在创建 swap 文件...${NC}\n"
-    if dd if=/dev/zero of=/swapfile bs=1M count="$swap_size" status=progress 2>/dev/null \
-        && chmod 600 /swapfile \
-        && mkswap /swapfile >/dev/null \
-        && swapon /swapfile; then
-        # 确保 /etc/fstab 中有记录
-        if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+    if ! ( umask 077; dd if=/dev/zero of=/swapfile.new bs=1M count="$swap_size" status=progress \
+            && mkswap /swapfile.new >/dev/null ); then
+        rm -f /swapfile.new
+        printf "${RED}✘ Swap 文件创建失败。${NC}\n"
+    elif [ "$was_active" -eq 1 ] && ! swapoff /swapfile; then
+        rm -f /swapfile.new
+        printf "${RED}✘ 关闭现有 swap 失败（可能内存不足），原 swap 保持不变。${NC}\n"
+    else
+        [ -f /swapfile ] && mv -f /swapfile /swapfile.old
+        if mv -f /swapfile.new /swapfile && swapon /swapfile; then
+            rm -f /swapfile.old
+            ok=1
+            printf "${GREEN}✔ Swap 创建成功，大小 %sMB${NC}\n" "$swap_size"
+        else
+            rm -f /swapfile /swapfile.new
+            printf "${RED}✘ 启用失败，请检查文件系统是否支持（如 btrfs/zfs）。${NC}\n"
+            if [ -f /swapfile.old ]; then
+                mv -f /swapfile.old /swapfile
+                [ "$was_active" -eq 1 ] && swapon /swapfile && printf "${YELLOW}已恢复原 swap。${NC}\n"
+            fi
+        fi
+    fi
+
+    # 让 /etc/fstab 与实际文件保持一致
+    if [ -f /swapfile ]; then
+        if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile" \
+            && ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
             echo "/swapfile none swap sw 0 0" >> /etc/fstab
         fi
-        printf "${GREEN}✔ Swap 创建成功，大小 ${swap_size}MB${NC}\n"
     else
-        rm -f /swapfile
-        printf "${RED}✘ Swap 创建失败，请检查磁盘空间或文件系统是否支持（如 btrfs/zfs）。${NC}\n"
+        sed -i '/^[[:space:]]*\/swapfile[[:space:]]/d' /etc/fstab
     fi
-    read -rp "按回车键继续..." dummy
+    pause "按回车键继续..."
+    [ "$ok" = 1 ]
 }
 
 check_security_updates() {
-    clear
+    cls
     printf "${BLUE}===== 安全更新检查 =====${NC}\n"
 
+    local check_only="${1:-0}" rc_out=0
     local os_family=""
     if command -v apt-get &>/dev/null; then
         os_family="debian"
@@ -253,19 +361,19 @@ check_security_updates() {
         os_family="yum"
     else
         printf "${RED}未识别的包管理器，无法检查更新。${NC}\n"
-        read -rp "按回车键返回..." dummy
-        return
+        pause "按回车键返回..."
+        return 1
     fi
 
     case "$os_family" in
         debian)
             printf "${YELLOW}正在刷新软件源...${NC}\n"
             local apt_err
-            apt_err=$(apt-get update -qq 2>&1)
+            apt_err=$(apt-get update -qq -o APT::Update::Error-Mode=any 2>&1)
             if [ $? -ne 0 ]; then
                 printf "${RED}软件源刷新失败：${NC}\n%s\n" "$apt_err"
-                read -rp "按回车键返回..." dummy
-                return
+                pause "按回车键返回..."
+                return 1
             fi
 
             local upgrade_list upgradable_all upgradable_sec sec_list
@@ -280,7 +388,8 @@ check_security_updates() {
 
             if [ "$upgradable_sec" -eq 0 ]; then
                 printf "${GREEN}✔ 没有待安装的安全更新。${NC}\n"
-                read -rp "按回车键返回..." dummy
+                show_reboot_status
+                pause "按回车键返回..."
                 return
             fi
 
@@ -289,7 +398,9 @@ check_security_updates() {
             echo "$sec_list" | sed 's/^/  - /'
             echo ""
 
-            if confirm_action "是否立即安装安全更新？"; then
+            if [ "$check_only" = 1 ]; then
+                rc_out=100
+            elif ask "是否立即安装安全更新？"; then
                 local sec_pkgs
                 sec_pkgs="$sec_list"
                 if [ -n "$sec_pkgs" ]; then
@@ -297,11 +408,15 @@ check_security_updates() {
                     if DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y $sec_pkgs; then
                         printf "${GREEN}✔ 安全更新安装完成。${NC}\n"
                     else
+                        rc_out=1
                         printf "${RED}✘ 安全更新安装过程中出现错误，请检查日志。${NC}\n"
                     fi
                 else
+                    rc_out=1
                     printf "${RED}未能获取安全更新包列表。${NC}\n"
                 fi
+            else
+                rc_out=100
             fi
             ;;
         dnf|yum)
@@ -312,14 +427,23 @@ check_security_updates() {
             fi
 
             printf "${YELLOW}正在检查更新...${NC}\n"
-            local sec_output sec_count
-            sec_output=$($pm -q check-update --security 2>/dev/null | awk 'NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/')
+            local raw rc sec_output sec_count
+            # check-update 退出码：0 无更新，100 有更新，其他为出错
+            raw=$($pm -q check-update --security 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+                printf "${RED}检查更新失败（退出码 %s）：${NC}\n%s\n" "$rc" "$raw"
+                pause "按回车键返回..."
+                return 1
+            fi
+            sec_output=$(echo "$raw" | awk 'NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/')
             sec_count=$(echo "$sec_output" | grep -c . || true)
             [ -z "$sec_output" ] && sec_count=0
 
             if [ "$sec_count" -eq 0 ]; then
                 printf "${GREEN}✔ 没有待安装的安全更新（或当前包管理器不支持安全更新过滤）。${NC}\n"
-                read -rp "按回车键返回..." dummy
+                show_reboot_status
+                pause "按回车键返回..."
                 return
             fi
 
@@ -327,17 +451,159 @@ check_security_updates() {
             echo "$sec_output"
             echo ""
 
-            if confirm_action "是否立即安装安全更新？"; then
+            if [ "$check_only" = 1 ]; then
+                rc_out=100
+            elif ask "是否立即安装安全更新？"; then
                 if $pm update --security -y; then
                     printf "${GREEN}✔ 安全更新安装完成。${NC}\n"
                 else
-                    printf "${RED}✘ 安全更新安装过程中出现错误，请检查日志。${NC}\n"
+                    rc_out=1
+                        printf "${RED}✘ 安全更新安装过程中出现错误，请检查日志。${NC}\n"
                 fi
+            else
+                rc_out=100
             fi
             ;;
     esac
 
-    read -rp "按回车键继续..." dummy
+    show_reboot_status
+    pause "按回车键继续..."
+    return $rc_out
+}
+
+auto_update_enabled() {
+    if command -v apt-get &>/dev/null; then
+        apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null | grep -q '"1"' \
+            && command -v unattended-upgrade &>/dev/null \
+            && systemctl is-enabled --quiet apt-daily.timer 2>/dev/null \
+            && systemctl is-enabled --quiet apt-daily-upgrade.timer 2>/dev/null
+    else
+        systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null \
+            && grep -qE '^[[:space:]]*apply_updates[[:space:]]*=[[:space:]]*yes' "${DNF_AUTO_CONF:-/etc/dnf/automatic.conf}"
+    fi
+}
+
+# $1: on | off
+set_auto_update() {
+    local action="$1" conf
+    if command -v apt-get &>/dev/null; then
+        conf="${APT_AUTO_CONF:-/etc/apt/apt.conf.d/52vn-auto-upgrades}"
+        local flag=0
+        if [ "$action" = on ]; then
+            flag=1
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades || return 1
+        fi
+        cat > "$conf" <<EOF || return 1
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "$flag";
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+        if [ "$action" = on ]; then
+            systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || return 1
+        fi
+    elif command -v dnf &>/dev/null; then
+        if [ "$action" = off ]; then
+            systemctl disable --now dnf-automatic.timer
+            return
+        fi
+        conf="${DNF_AUTO_CONF:-/etc/dnf/automatic.conf}"
+        dnf install -y dnf-automatic || return 1
+        if [ ! -f "$conf" ]; then
+            printf "${RED}找不到 %s（dnf5 系统的配置方式不同，本脚本暂不支持）。${NC}\n" "$conf"
+            return 1
+        fi
+        [ -f "$conf.vnbak" ] || cp -p "$conf" "$conf.vnbak"
+        sed -i -E -e 's/^[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' \
+                  -e 's/^[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "$conf"
+        systemctl enable --now dnf-automatic.timer || return 1
+    else
+        printf "${RED}当前系统不支持（仅支持 apt 和 dnf）。${NC}\n"
+        return 1
+    fi
+}
+
+auto_update_menu() {
+    cls
+    printf "${BLUE}===== 自动安全更新 =====${NC}\n"
+    local action="${1:-}" rc=0
+    if auto_update_enabled; then
+        printf "当前状态: ${GREEN}已开启${NC}\n"
+    else
+        printf "当前状态: ${YELLOW}未开启${NC}\n"
+    fi
+    if [ -z "$action" ]; then
+        local c
+        read -rp "1. 开启  2. 关闭  0. 返回: " c
+        case $c in 1) action=on ;; 2) action=off ;; *) return 0 ;; esac
+    fi
+    case "$action" in
+        status) auto_update_enabled || rc=3 ;;
+        on)
+            if set_auto_update on && auto_update_enabled; then
+                printf "${GREEN}✔ 已开启自动安全更新（不会自动重启）。${NC}\n"
+            else
+                rc=1
+                printf "${RED}✘ 开启失败，请查看上面的输出。${NC}\n"
+            fi ;;
+        off)
+            if set_auto_update off; then
+                printf "${GREEN}✔ 已关闭自动安全更新。${NC}\n"
+            else
+                rc=1
+                printf "${RED}✘ 关闭失败。${NC}\n"
+            fi ;;
+    esac
+    pause "按回车键继续..."
+    return $rc
+}
+
+# 只列出，不安装。返回值：0 无可升级，100 有，1 出错
+list_all_updates() {
+    cls
+    printf "${BLUE}===== 全部可升级软件包 =====${NC}\n"
+    local raw rc list
+    if command -v apt-get &>/dev/null; then
+        if ! raw=$(apt-get update -qq -o APT::Update::Error-Mode=any 2>&1) \
+            || ! raw=$(LC_ALL=C apt-get -s dist-upgrade 2>&1); then
+            printf "${RED}检查失败：${NC}\n%s\n" "$raw"
+            pause "按回车键返回..."
+            return 1
+        fi
+        # 模拟输出: Inst 包名 [旧版本] (新版本 来源 [架构])
+        list=$(echo "$raw" | awk '$1=="Inst" {
+            line=$0; sub(/^[^(]*\(/, "", line); sub(/ \[[^]]*\]\).*$/, "", line)
+            sub(/^[^ ]+ /, "", line)
+            tag = (line ~ /(^|, )(Debian|Ubuntu)/) ? "官方" : "第三方"
+            printf "%s\t%s\t%s\n", tag, $2, line }')
+    else
+        local pm=yum
+        command -v dnf &>/dev/null && pm=dnf
+        raw=$($pm -q check-update 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+            printf "${RED}检查失败（退出码 %s）：${NC}\n%s\n" "$rc" "$raw"
+            pause "按回车键返回..."
+            return 1
+        fi
+        list=$(echo "$raw" | awk '/^Obsoleting/ {exit}
+            NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/ {
+            tag = (tolower($3) ~ /^(baseos|appstream|crb|powertools|extras|updates|fedora|base)$/) ? "官方" : "第三方"
+            printf "%s\t%s\t%s\n", tag, $1, $3 }')
+    fi
+
+    rc=0
+    if [ -z "$list" ]; then
+        printf "${GREEN}✔ 没有可升级的软件包。${NC}\n"
+    else
+        rc=100
+        printf "总数: %s，其中第三方: %s\n\n" "$(echo "$list" | wc -l)" "$(echo "$list" | grep -c '^第三方' || true)"
+        # 第三方排在前面
+        { echo "$list" | grep '^第三方'; echo "$list" | grep '^官方'; } \
+            | awk -F'\t' '{printf "  [%s] %s  (%s)\n", $1, $2, $3}'
+        printf "\n${YELLOW}仅列出，未安装任何内容。容器镜像和手动安装的软件不在此清单内。${NC}\n"
+    fi
+    pause "按回车键继续..."
+    return $rc
 }
 
 system_opt_menu() {
@@ -348,17 +614,73 @@ system_opt_menu() {
         echo "2. 安装/开启 BBR"
         echo "3. 虚拟内存配置 (Swap)"
         echo "4. 检查/安装安全更新"
+        echo "5. 时间同步检查"
+        echo "6. 自动安全更新 (开启/关闭)"
+        echo "7. 查看全部可升级软件包"
         echo "0. 返回上级菜单"
-        read -rp "请选择: " opt_choice
+        read -rp "请选择: " opt_choice || break
         case $opt_choice in
             1) show_system_info ;;
             2) install_bbr ;;
             3) config_swap ;;
             4) check_security_updates ;;
+            5) check_time_sync ;;
+            6) auto_update_menu ;;
+            7) list_all_updates ;;
             0) break ;;
             *) printf "${RED}无效选项${NC}\n"; sleep 1 ;;
         esac
     done
 }
 
+usage() {
+    cat <<EOF
+用法: $(basename "$0") [命令]
+  (无参数)          进入交互菜单
+  info              系统与网络信息
+  bbr               开启 BBR
+  swap <MB> [-y]    创建/替换 swap
+  updates --check   只检查安全更新（退出码 0 无，100 有，1 出错）
+  updates [-y]      检查并安装安全更新
+  updates --all     列出全部可升级包并标注第三方源（退出码同 --check）
+  auto on|off       开启/关闭自动安全更新
+  auto status       查看状态（退出码 0 已开启，3 未开启）
+  time              时间同步检查（未同步时退出码 1）
+  help              显示帮助
+EOF
+}
+
+run_cli() {
+    CLI_MODE=1
+    local cmd="$1" check=0 size="" arg
+    shift
+    for arg in "$@"; do
+        case "$cmd:$arg" in
+            swap:-y|updates:-y) ASSUME_YES=1 ;;
+            updates:--check) check=1 ;;
+            updates:--all) check=all ;;
+            auto:on|auto:off|auto:status) [ -z "$size" ] || { usage; return 2; }; size="$arg" ;;
+            swap:*[!0-9]*) usage; return 2 ;;
+            swap:*) [ -z "$size" ] || { usage; return 2; }; size="$arg" ;;
+            *) usage; return 2 ;;
+        esac
+    done
+    case "$cmd" in
+        info) show_system_info ;;
+        bbr) install_bbr ;;
+        swap) [ -n "$size" ] || { usage; return 2; }; config_swap "$size" ;;
+        updates)
+            if [ "$check" = all ]; then list_all_updates; else check_security_updates "$check"; fi ;;
+        auto) [ -n "$size" ] || { usage; return 2; }; auto_update_menu "$size" ;;
+        time) check_time_sync ;;
+        help|-h|--help) usage ;;
+        *) usage; return 2 ;;
+    esac
+}
+
+# 仅在直接执行且带参数时走 CLI；被主脚本 source 时仍进入菜单
+if [[ "${BASH_SOURCE[0]}" == "$0" && $# -gt 0 ]]; then
+    run_cli "$@"
+    exit $?
+fi
 system_opt_menu
