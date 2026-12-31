@@ -338,6 +338,8 @@ config_swap() {
     if [ -f /swapfile ]; then
         if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "/swapfile" \
             && ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+            # 原文件末尾没有换行时先补一个，避免与最后一行粘在一起
+            [ -n "$(tail -c1 /etc/fstab 2>/dev/null)" ] && echo >> /etc/fstab
             echo "/swapfile none swap sw 0 0" >> /etc/fstab
         fi
     else
@@ -345,6 +347,24 @@ config_swap() {
     fi
     pause "按回车键继续..."
     [ "$ok" = 1 ]
+}
+
+# 输入 apt list --upgradable 的行，输出含安全修复的包名。
+# 不能只看候选版本的来源：安全修复之后 -updates 可能发布了更高版本。
+list_security_pkgs() {
+    local line name arch old ver
+    while read -r line; do
+        [[ $line =~ ^([^/]+)/[^\ ]+\ [^\ ]+\ ([^\ ]+)\ \[upgradable\ from:\ ([^]]+)\] ]] || continue
+        name=${BASH_REMATCH[1]} arch=${BASH_REMATCH[2]} old=${BASH_REMATCH[3]}
+        [ "$arch" = all ] || name="$name:$arch"
+        while read -r ver; do
+            if dpkg --compare-versions "$ver" gt "$old"; then
+                echo "$name"
+                break
+            fi
+        done < <(apt-cache madison "$name" 2>/dev/null \
+                 | awk -F'|' '$3 ~ /-security\/|debian-security/ {gsub(/ /, "", $2); print $2}')
+    done
 }
 
 check_security_updates() {
@@ -376,11 +396,22 @@ check_security_updates() {
                 return 1
             fi
 
+            # 没有配置安全源时，结果为 0 没有意义
+            if ! apt-cache policy 2>/dev/null | grep -qE -- '-security|debian-security'; then
+                printf "${RED}✘ 未检测到安全更新源，无法判断。请检查 /etc/apt/sources.list 和 sources.list.d/。${NC}\n"
+                pause "按回车键返回..."
+                return 1
+            fi
+
             local upgrade_list upgradable_all upgradable_sec sec_list
-            upgrade_list=$(apt list --upgradable 2>/dev/null | grep '^[^ ]*/')
+            if ! upgrade_list=$(LC_ALL=C apt list --upgradable 2>/dev/null); then
+                printf "${RED}获取可升级列表失败。${NC}\n"
+                pause "按回车键返回..."
+                return 1
+            fi
+            upgrade_list=$(echo "$upgrade_list" | grep '^[^ ]*/')
             upgradable_all=$(echo "$upgrade_list" | grep -c . || true)
-            # 仅匹配仓库名（第二段）中的 -security，避免包名含 -security 时误判
-            sec_list=$(echo "$upgrade_list" | awk -F'[/ ]' '$2 ~ /-security/ {print $1}')
+            sec_list=$(echo "$upgrade_list" | list_security_pkgs)
             upgradable_sec=$(echo "$sec_list" | grep -c . || true)
 
             printf "可升级软件包总数 : %s\n" "$upgradable_all"
@@ -405,12 +436,17 @@ check_security_updates() {
                 sec_pkgs="$sec_list"
                 if [ -n "$sec_pkgs" ]; then
                     # shellcheck disable=SC2086
-                    if DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y $sec_pkgs; then
+                    local auto_pkgs
+                    auto_pkgs=$(apt-mark showauto $sec_pkgs)
+                    if DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y --no-remove \
+                        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $sec_pkgs; then
                         printf "${GREEN}✔ 安全更新安装完成。${NC}\n"
                     else
                         rc_out=1
                         printf "${RED}✘ 安全更新安装过程中出现错误，请检查日志。${NC}\n"
                     fi
+                    # 还原“自动安装”标记
+                    [ -n "$auto_pkgs" ] && apt-mark auto $auto_pkgs >/dev/null
                 else
                     rc_out=1
                     printf "${RED}未能获取安全更新包列表。${NC}\n"
@@ -421,7 +457,7 @@ check_security_updates() {
             ;;
         dnf|yum)
             local pm="$os_family"
-            if [ "$pm" = "yum" ] && ! rpm -q yum-plugin-security &>/dev/null; then
+            if [ "$pm" = "yum" ] && ! rpm -q --whatprovides yum-plugin-security &>/dev/null; then
                 printf "${YELLOW}提示: 未检测到 yum-plugin-security 插件，安全更新识别可能不准确。${NC}\n"
                 printf "${YELLOW}建议先执行: yum install -y yum-plugin-security${NC}\n\n"
             fi
@@ -436,11 +472,16 @@ check_security_updates() {
                 pause "按回车键返回..."
                 return 1
             fi
-            sec_output=$(echo "$raw" | awk 'NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/')
+            sec_output=$(echo "$raw" | awk '/^Obsoleting/ {exit} NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/')
             sec_count=$(echo "$sec_output" | grep -c . || true)
             [ -z "$sec_output" ] && sec_count=0
 
             if [ "$sec_count" -eq 0 ]; then
+                if is_centos; then
+                    printf "${YELLOW}无法判断：CentOS 源通常不含安全公告信息，请查看全部可升级软件包。${NC}\n"
+                    pause "按回车键返回..."
+                    return 1
+                fi
                 printf "${GREEN}✔ 没有待安装的安全更新（或当前包管理器不支持安全更新过滤）。${NC}\n"
                 show_reboot_status
                 pause "按回车键返回..."
@@ -482,6 +523,8 @@ auto_update_enabled() {
             && grep -qE '^[[:space:]]*apply_updates[[:space:]]*=[[:space:]]*yes' "${DNF_AUTO_CONF:-/etc/dnf/automatic.conf}"
     fi
 }
+
+is_centos() { grep -qE '^ID="?centos"?$' "${OS_RELEASE:-/etc/os-release}" 2>/dev/null; }
 
 valid_time() { [[ "$1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; }
 
@@ -552,6 +595,10 @@ EOF
             set_dnf_reboot_timer "" && systemctl disable --now dnf-automatic.timer
             return
         fi
+        if is_centos; then
+            printf "${RED}CentOS 源通常不含安全公告信息，仅安全更新可能什么都不会安装，未做任何修改。${NC}\n"
+            return 1
+        fi
         conf="${DNF_AUTO_CONF:-/etc/dnf/automatic.conf}"
         dnf install -y dnf-automatic || return 1
         if [ ! -f "$conf" ]; then
@@ -578,6 +625,9 @@ auto_update_menu() {
         local cur
         cur=$(auto_reboot_time)
         printf "自动重启: %s\n" "${cur:-关闭}"
+        if is_centos; then
+            printf "${YELLOW}警告: CentOS 上的仅安全更新可能实际没有安装任何补丁。${NC}\n"
+        fi
     else
         printf "当前状态: ${YELLOW}未开启${NC}\n"
     fi
@@ -645,7 +695,10 @@ list_all_updates() {
         fi
         list=$(echo "$raw" | awk '/^Obsoleting/ {exit}
             NF==3 && $1 ~ /\.[A-Za-z0-9_]+$/ {
-            tag = (tolower($3) ~ /^(baseos|appstream|crb|powertools|extras|updates|fedora|base)$/) ? "官方" : "第三方"
+            r = tolower($3)
+            tag = (r ~ /^(baseos|appstream|crb|powertools|extras|updates|fedora|base)$/ \
+                || r ~ /^(rhel|codeready-builder-for-rhel)-.*-rpms$/ \
+                || r ~ /^ol[0-9]+_(baseos|appstream|uekr|codeready|latest)/) ? "官方" : "第三方"
             printf "%s\t%s\t%s\n", tag, $1, $3 }')
     fi
 
