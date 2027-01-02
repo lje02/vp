@@ -1407,9 +1407,10 @@ EOF
 _nginx_write_jail() {
     local jail_name="$1" filter_name="$2" failregex="$3"
     local def_maxretry="$4" def_findtime="$5" def_bantime="$6" desc="$7" ignoreregex="$8"
+    local def_log="${9:-/var/log/nginx/*access*.log}" log_pattern maxretry findtime bantime
 
     read -rp "日志文件路径 (支持通配符；Nginx 默认 /var/log/nginx/*access*.log，若读 Node/PM2 应用日志请填对应路径，如 /root/.pm2/logs/app-out.log): " log_pattern
-    log_pattern=${log_pattern:-"/var/log/nginx/*access*.log"}
+    log_pattern=${log_pattern:-"$def_log"}
     if ! compgen -G "$log_pattern" > /dev/null 2>&1; then
         printf "${YELLOW}⚠ 未在该路径下找到匹配的日志文件，请确认路径正确（仍会继续写入配置）。${NC}\n"
     fi
@@ -1465,6 +1466,27 @@ EOF
     fi
 }
 
+# ---------- DropNest ----------
+# 覆盖：登录页与上传接口失败(401/429)，以及带用户名的 Basic 认证失败。
+# 只应指向 DropNest 站点自己的日志，通配所有站点会连带统计别的应用。
+enable_dropnest_protection() {
+    local domain log
+    read -rp "DropNest 的域名(如 pic.example.com): " domain
+    if ! [[ $domain =~ ^[A-Za-z0-9.-]+$ ]]; then
+        printf "${RED}域名格式无效，已取消${NC}\n"; return
+    fi
+    log="/var/log/nginx/${domain}.access.log"   # nginx-gateway.sh 的站点日志命名
+    if [ ! -f "$log" ]; then
+        printf "${YELLOW}⚠ 未找到 %s${NC}\n" "$log"
+        read -rp "请输入该站点的访问日志路径: " log
+        [ -f "$log" ] || { printf "${RED}日志不存在，已取消（缺日志的 jail 会导致 Fail2Ban 加载失败）${NC}\n"; return; }
+    fi
+    local regex='^<HOST> - \S+ \[[^\]]*\] "POST /(?:login|api/upload)[^"]*" (?:401|429) '
+    regex+=$'\n            ^<HOST> - (?!- )\\S+ \\[[^\\]]*\\] "[^"]*" 401 '
+    # 应用自身是 15 分钟内 10 次锁定，这里略严一些，直接在防火墙层丢弃
+    _nginx_write_jail "dropnest" "dropnest" "$regex" 8 900 3600 "DropNest 登录防护" "" "$log"
+}
+
 enable_nginx_generic_protection() {
     if ! f2b_running; then
         printf "${RED}Fail2Ban 未运行，请先启动。${NC}\n"
@@ -1488,6 +1510,7 @@ enable_nginx_generic_protection() {
         echo "8. GraphQL 接口滥用防护 (/graphql, /api/graphql 高频)"
         echo "9. Gallery-App 登录接口爆破防护 (/api/login, /api/monkey/login)"
         echo "10. 自定义规则 (自行输入 failregex，如某接口爆破)"
+        echo "11. DropNest 后台登录/上传接口爆破防护"
         echo "0. 返回"
         read -rp "选择: " g_choice
         case $g_choice in
@@ -1564,6 +1587,10 @@ enable_nginx_generic_protection() {
                 [ -z "$custom_regex" ] && continue
                 if [[ "$custom_regex" != *"<HOST>"* ]]; then printf "${RED}failregex 必须包含 <HOST>${NC}\n"; sleep 1; continue; fi
                 _nginx_write_jail "$cname" "$cname" "$custom_regex" 5 300 3600 "自定义规则($cname)"
+                read -rp "按回车键继续..." dummy
+                ;;
+            11)
+                enable_dropnest_protection
                 read -rp "按回车键继续..." dummy
                 ;;
             0) break ;;
